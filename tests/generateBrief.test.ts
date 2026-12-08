@@ -13,6 +13,7 @@ import {
 } from '../src/brief/generateBrief.js';
 import {
   buildSlackText,
+  escapeJsString,
   formatShortTime,
   renderBriefHtml,
   renderBriefMarkdown,
@@ -1346,5 +1347,16 @@ describe('rerenderBrief', () => {
 
     const html = await readFile(result!.htmlFile, 'utf-8');
     expect(html).toContain('test.mp3');
+  });
+});
+
+describe('escapeJsString', () => {
+  test('round-trips through a JS string literal', () => {
+    const text = "it's a \\ path\nnext line </script><b>x</b>   end";
+    expect(new Function(`return '${escapeJsString(text)}';`)()).toBe(text.replace(/\r/g, ''));
+  });
+
+  test('never emits a closing script tag', () => {
+    expect(escapeJsString('</script><script>alert(1)</script>')).not.toContain('</');
   });
 });

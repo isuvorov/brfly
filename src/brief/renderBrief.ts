@@ -212,6 +212,21 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+/**
+ * Escapes text for a single-quoted JS string inside an inline <script>.
+ * `<` becomes \x3c so LLM or transcript text containing `</script>` cannot close the block.
+ */
+export function escapeJsString(text: string): string {
+  return text
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/</g, '\\x3c')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 export function buildThemeCSS(): string {
   return `
   :root {
@@ -499,8 +514,6 @@ export function renderBriefHtml(
   const slackHtml = buildSlackHtml(data);
 
   // Escape strings for embedding in JS
-  const escapeJsString = (s: string) =>
-    s.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n').replace(/\r/g, '');
 
   const bodyClass = hasRightPanel ? '' : ' class="no-right-panel"';
 
