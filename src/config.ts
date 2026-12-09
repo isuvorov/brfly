@@ -42,6 +42,13 @@ export const SRT_MONITOR_INTERVAL_MS = 500;
 
 // Quick voice-to-text (`brfly t <file>`) settings
 export const QUICK_TEXT_COMMANDS = ['t', 'text'] as const;
+
+// `brfly serve`: OpenAI-compatible /v1/audio/transcriptions, e.g. behind LiteLLM
+export const SERVE_COMMAND = 'serve';
+export const DEFAULT_SERVE_HOST = process.env.BRFLY_HOST || '127.0.0.1';
+export const DEFAULT_SERVE_PORT = Number(process.env.BRFLY_PORT) || 8765;
+// OpenAI's upload limit for /v1/audio/transcriptions
+export const DEFAULT_SERVE_MAX_MB = 25;
 export const SPEECH_SAMPLE_RATE = 16000;
 export const SHERPA_MODELS_URL =
   'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models';

@@ -111,6 +111,69 @@ By default it uses Sber's **GigaAM v4** (Russian + English, with punctuation and
 | `--language` | `-l` | `auto` | Language (whisper models only) |
 | `--models-dir` | | `~/.local/share/brfly/models` | Model storage |
 
+## Transcription Server (OpenAI / LiteLLM)
+
+`brfly serve` keeps GigaAM loaded in memory and answers the OpenAI audio API, so anything that speaks it — [LiteLLM](https://docs.litellm.ai), the `openai` SDK, curl — transcribes through your machine. The model loads once at start (~1 s, ~0.5 GB RAM); then 25 s of speech takes about half a second on an M-series Mac.
+
+```bash
+brfly serve                              # http://127.0.0.1:8765, no key
+brfly serve --host 0.0.0.0 --api-key s3cret   # reachable from the network, key required
+```
+
+```bash
+curl http://127.0.0.1:8765/v1/audio/transcriptions \
+  -H 'Authorization: Bearer s3cret' \
+  -F file=@voice.ogg -F model=gigaam
+# {"text":"Привет, Гриша. Как дела?"}
+```
+
+| Endpoint | |
+|----------|---|
+| `POST /v1/audio/transcriptions` | multipart `file` (anything ffmpeg reads) and `model` (any value — the loaded model answers); `response_format`: `json` (default), `text`, `srt`, `vtt`, `verbose_json`; errors in the OpenAI shape |
+| `GET /v1/models` | the loaded model |
+| `GET /health` | `{"status":"ok"}`, open without a key |
+
+Requests are recognized one at a time; uploads go to a temp dir and are deleted right after. One log line per request goes to stderr.
+
+| Option | Alias | Default | Description |
+|--------|-------|---------|-------------|
+| `--host` | | `127.0.0.1` (`BRFLY_HOST`) | Interface; `0.0.0.0` for every interface |
+| `--port` | `-p` | `8765` (`BRFLY_PORT`) | Port |
+| `--model` | `-m` | `gigaam` | GigaAM model, pulled on first use |
+| `--api-key` | | `BRFLY_API_KEY` | Require `Authorization: Bearer <key>` |
+| `--threads` | `-t` | min(8, CPUs) | CPU threads |
+| `--max-mb` | | `25` | Largest upload |
+| `--models-dir` | | `~/.local/share/brfly/models` | Model storage |
+
+### Behind LiteLLM
+
+```yaml
+model_list:
+  - model_name: gigaam
+    litellm_params:
+      model: openai/gigaam
+      api_base: http://<brfly host>:8765/v1
+      api_key: s3cret          # = brfly serve --api-key
+    model_info:
+      mode: audio_transcription
+```
+
+Clients then call LiteLLM's `/v1/audio/transcriptions` with `model: gigaam` and their LiteLLM key.
+
+### From code
+
+```ts
+import { createGigaamRecognizer, ensureGigaamModels, startTranscriptionServer } from 'brfly';
+
+const recognizer = await createGigaamRecognizer(await ensureGigaamModels(modelsDir), 4);
+for await (const phrase of recognizer.transcribe('voice.ogg')) console.log(phrase.text);
+
+const server = await startTranscriptionServer({
+  host: '127.0.0.1', port: 8765, model: 'gigaam:v4',
+  transcribe: (file) => recognizer.transcribe(file),
+});
+```
+
 ## Model Management
 
 Models are managed like in ollama: `name:tag`, pulled once, stored in `~/.local/share/brfly/models/` (`BRFLY_MODELS_DIR`).
@@ -202,6 +265,9 @@ src/
   convertToMp3.ts — FFmpeg: MOV → MP3
   transcribe.ts   — whisper-cli: MP3 → TXT (GPU Metal)
   quickText.ts    — `brfly t`: quick voice-to-text to stdout
+  serve.ts        — `brfly serve`: OpenAI-compatible transcription server
+  transcriptionServer.ts — /v1/audio/transcriptions handler + node:http server
+  format.ts       — transcript text / SRT / VTT formatting
   gigaam.ts       — GigaAM v4 + Silero VAD via sherpa-onnx-node
   timing.ts       — Performance tracking
   index.ts        — CLI entry point (yargs + orchestration)

@@ -10,6 +10,7 @@ import { DEFAULT_MAX_PARSE_RETRIES, generateBrief } from './brief/generateBrief.
 import { generateIndex } from './brief/generateIndex.js';
 import { isModelCommand, runModelCommand } from './commands/modelsCli.js';
 import { isQuickTextCommand, parseQuickTextArgs, runQuickText } from './commands/quickText.js';
+import { isServeCommand, parseServeArgs, runServe } from './commands/serve.js';
 import {
   DEFAULT_BRIEF_LANG,
   DEFAULT_BRIEF_STYLE,
@@ -48,7 +49,7 @@ function parseArgs(): CliOptions {
   const argv = yargs(hideBin(process.argv))
     .scriptName('brfly')
     .usage(
-      '$0 [path] [options]\n$0 t <file...>  Quick voice-to-text to stdout (see: $0 t --help)\n$0 pull <model>  Download a model (also: $0 list, $0 rm)',
+      '$0 [path] [options]\n$0 t <file...>  Quick voice-to-text to stdout (see: $0 t --help)\n$0 pull <model>  Download a model (also: $0 list, $0 rm)\n$0 serve  OpenAI-compatible transcription server (see: $0 serve --help)',
     )
     .positional('path', {
       type: 'string',
@@ -397,6 +398,8 @@ if (isQuickTextCommand(cliArgs)) {
   runQuickText(parseQuickTextArgs(cliArgs)).catch(failToStderr);
 } else if (isModelCommand(cliArgs)) {
   runModelCommand(cliArgs).catch(failToStderr);
+} else if (isServeCommand(cliArgs)) {
+  runServe(parseServeArgs(cliArgs)).catch(failToStderr);
 } else {
   main().catch((error) => {
     log.error('Fatal error', { error });

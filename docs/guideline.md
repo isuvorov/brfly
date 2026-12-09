@@ -94,7 +94,10 @@ project/
 | `modelsCli.ts`    | `brfly pull/list/ls/rm` subcommands (yargs), table formatting |
 | `timing.ts`       | TimingTracker class for ffmpeg/whisper performance tracking     |
 | `quickText.ts`    | `brfly t` subcommand: arg parsing, gigaam/whisper engines, text/SRT to stdout |
-| `gigaam.ts`       | GigaAM v4 model download, ffmpeg → f32le stream → Silero VAD → sherpa-onnx recognizer |
+| `gigaam.ts`       | GigaAM v4 model download; `createGigaamRecognizer` loads the model once, its `transcribe` runs ffmpeg → f32le stream → Silero VAD → sherpa-onnx recognizer; `transcribeWithGigaam` = load + transcribe |
+| `format.ts`       | Transcript formatting shared by `brfly t` and `brfly serve`: `phraseSeparator`, `segmentsToText`, SRT/VTT |
+| `serve.ts`        | `brfly serve` subcommand: args, model loading, request log lines on stderr |
+| `transcriptionServer.ts` | `createTranscriptionHandler` (Web Request → Response, OpenAI audio API) and `startTranscriptionServer` (node:http) |
 
 ### Test Structure
 
@@ -109,6 +112,7 @@ project/
 | `registry.test.ts`      | Name resolution, aliases, catalog consistency, model paths |
 | `modelStore.test.ts`    | pull/rm/list via `file://` URLs (no network), legacy migration, size/age formatting |
 | `modelsCli.test.ts`     | Subcommand detection, tables, CLI errors |
+| `serve.test.ts`         | `brfly serve` args/log lines; handler formats, auth, limits, errors, one-at-a-time queue on a fake transcriber; real HTTP; GigaAM over HTTP (skipped without the model) |
 | `quickText.test.ts`     | `brfly t` args/SRT helpers; phraseSeparator; GigaAM E2E on `tests/fixtures/speech-ru.ogg` (skipped if models are not downloaded; point `BRFLY_MODELS_DIR` at them) |
 
 ## Commands
@@ -120,6 +124,7 @@ bun run start /path/to/file.mov   # Transcribe single file
 bun run start /path/ -m large -l ru  # Specify model and language
 bun run start t voice.ogg         # Quick voice-to-text → stdout
 bun run start pull gigaam         # Download a model (also: list [-a], rm)
+bun run start serve               # OpenAI-compatible transcription server
 
 # Build
 bun run build                     # Build CLI (bun build → dist/)
@@ -177,6 +182,16 @@ Output files: `{name}.{model}.txt` (e.g., `recording.large-v3.txt`)
 - Models are downloaded on first use from sherpa-onnx GitHub releases (GigaAM, VAD) or Hugging Face (whisper) into `BRFLY_MODELS_DIR` (default `$XDG_DATA_HOME/brfly/models`, i.e. `~/.local/share/brfly/models`). Models are persistent user data, so they follow the XDG data dir like other tools — never `~/.cache`. A pre-existing `~/.cache/brfly/models` is moved there once (`migrateLegacyModels`).
 - `sherpa-onnx-node` is a native addon: it is imported lazily and marked `--external` in the build.
 - stdout carries only the transcript; notices and errors go to stderr.
+
+## Transcription Server (`brfly serve`)
+
+OpenAI-compatible speech-to-text for LiteLLM and other OpenAI clients. Routed in `cli.ts` like `brfly t` (an existing path named `serve` keeps batch mode).
+
+- Start: resolve the model (GigaAM only), `ensureGigaamModels`, `createGigaamRecognizer` — the model stays loaded for the life of the process.
+- `POST /v1/audio/transcriptions` (also without `/v1`): multipart `file` + `model`; the model field is accepted as is, the loaded model answers. `response_format` json/text/srt/vtt/verbose_json; text is joined exactly like `brfly t` (`segmentsToText`). The upload goes to a temp dir (only a safe extension survives from its name) and is deleted afterwards.
+- Recognition is CPU-bound on one shared model, so requests run through a one-at-a-time queue.
+- Errors use the OpenAI shape `{error: {message, type}}`: 401 without the `--api-key`, 413 over `--max-mb`, 400 for a missing/empty file, a bad format or audio ffmpeg cannot decode, 500 otherwise. `/health` is open without a key.
+- The handler (`src/server/transcriptionServer.ts`) works on Web `Request`/`Response` and receives a `SpeechTranscriber`, so it is tested without a model; `startTranscriptionServer` bridges it to `node:http` because the published bin runs under node.
 
 ## Model Management (`brfly pull` / `list` / `rm`)
 

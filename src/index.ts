@@ -18,7 +18,13 @@ export {
   MODEL_CATALOG,
   resolveModelName,
 } from './models/registry.js';
+export {
+  createTranscriptionHandler,
+  type RunningTranscriptionServer,
+  startTranscriptionServer,
+} from './server/transcriptionServer.js';
 export { detectLanguage } from './stt/detectLanguage.js';
-export { ensureGigaamModels, transcribeWithGigaam } from './stt/gigaam.js';
+export { formatSrt, formatVtt, segmentsToText } from './stt/format.js';
+export { createGigaamRecognizer, ensureGigaamModels, transcribeWithGigaam } from './stt/gigaam.js';
 export { deduplicateSrt, parseSrtToText, transcribeWithWhisper } from './stt/transcribe.js';
 export type * from './types.js';

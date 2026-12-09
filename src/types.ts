@@ -199,3 +199,46 @@ export interface GigaamModelPaths {
   tokens: string;
   vad: string;
 }
+
+/** A GigaAM model loaded once and reused for many files (createGigaamRecognizer) */
+export interface GigaamRecognizer {
+  transcribe(inputFile: string): AsyncGenerator<SpeechSegment>;
+}
+
+/** Turns a media file on disk into recognized phrases; the server's only dependency on a model */
+export type SpeechTranscriber = (inputFile: string) => AsyncIterable<SpeechSegment>;
+
+/** One finished request to the transcription server, for logging */
+export interface TranscriptionRequestLog {
+  method: string;
+  path: string;
+  status: number;
+  ms: number;
+  /** Uploaded file name and size, for transcription requests */
+  file?: string;
+  bytes?: number;
+  /** Seconds of recognized speech (end of the last phrase) */
+  audioSeconds?: number;
+  error?: string;
+}
+
+export interface TranscriptionServerOptions {
+  transcribe: SpeechTranscriber;
+  /** Model id shown in /v1/models and /health; requests may name any model */
+  model: string;
+  /** When set, requests need `Authorization: Bearer <apiKey>` */
+  apiKey?: string;
+  /** Largest accepted upload, bytes (OpenAI's limit is 25 MB) */
+  maxBytes?: number;
+  onRequest?: (entry: TranscriptionRequestLog) => void;
+}
+
+export interface ServeOptions {
+  host: string;
+  port: number;
+  model: string;
+  threads: number;
+  modelsDir: string;
+  apiKey?: string;
+  maxMb: number;
+}

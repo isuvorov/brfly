@@ -6,15 +6,14 @@ import { execa } from 'execa';
 import yargs from 'yargs';
 import {
   DEFAULT_LANGUAGE,
-  PARAGRAPH_PAUSE_SECONDS,
   QUICK_TEXT_COMMANDS,
-  SENTENCE_PARAGRAPH_PAUSE_SECONDS,
   SPEECH_MODELS_DIR,
   SPEECH_SAMPLE_RATE,
 } from '../config.js';
 import { resolveModelPath } from '../models/model.js';
 import { ensureWhisperModel } from '../models/modelStore.js';
 import { DEFAULT_SPEECH_MODEL, resolveModelName } from '../models/registry.js';
+import { formatSrtBlock, phraseSeparator } from '../stt/format.js';
 import { ensureGigaamModels, transcribeWithGigaam } from '../stt/gigaam.js';
 import { deduplicateSrt, parseSrtToText } from '../stt/transcribe.js';
 import type { GigaamModelPaths, QuickTextOptions, SpeechSegment } from '../types.js';
@@ -23,7 +22,10 @@ type SpeechEngine =
   | { kind: 'gigaam'; paths: GigaamModelPaths }
   | { kind: 'whisper'; modelPath: string };
 
-const DEFAULT_THREADS = Math.min(8, availableParallelism());
+// Kept here for existing imports; the formatting itself lives in stt/format.ts
+export { formatSrtBlock, formatSrtTime, phraseSeparator } from '../stt/format.js';
+
+export const DEFAULT_THREADS = Math.min(8, availableParallelism());
 
 /**
  * `brfly t <file>` / `brfly text <file>` — quick voice-to-text to stdout.
@@ -87,34 +89,6 @@ export function parseQuickTextArgs(args: string[]): QuickTextOptions {
     threads: argv.threads,
     modelsDir: argv.modelsDir,
   };
-}
-
-export function formatSrtTime(seconds: number): string {
-  const ms = Math.round(seconds * 1000);
-  const h = Math.floor(ms / 3600000);
-  const m = Math.floor((ms % 3600000) / 60000);
-  const s = Math.floor((ms % 60000) / 1000);
-  const pad = (n: number, len = 2) => String(n).padStart(len, '0');
-  return `${pad(h)}:${pad(m)}:${pad(s)},${pad(ms % 1000, 3)}`;
-}
-
-export function formatSrtBlock(index: number, segment: SpeechSegment): string {
-  return `${index}\n${formatSrtTime(segment.start)} --> ${formatSrtTime(segment.end)}\n${segment.text}\n\n`;
-}
-
-const SENTENCE_END = /[.!?…]["»)]?$/;
-
-/**
- * Separator printed before a phrase in plain-text mode. Phrases flow into one paragraph;
- * a new one starts after a pause that follows a finished sentence, or after any long pause.
- * VAD splits at the phrase-length limit leave almost no gap, so they never break a paragraph.
- */
-export function phraseSeparator(prev: SpeechSegment | undefined, next: SpeechSegment): string {
-  if (!prev) return '';
-  const pause = next.start - prev.end;
-  if (pause >= PARAGRAPH_PAUSE_SECONDS) return '\n\n';
-  if (pause >= SENTENCE_PARAGRAPH_PAUSE_SECONDS && SENTENCE_END.test(prev.text)) return '\n\n';
-  return ' ';
 }
 
 /** Resolves the model once for all files, pulling it if it is missing */
