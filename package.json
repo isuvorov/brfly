@@ -1,7 +1,7 @@
 {
   "type": "module",
   "name": "brfly",
-  "version": "0.0.2",
+  "version": "0.1.0",
   "description": "Transcribe voice messages, calls and videos to text on your Mac — GigaAM / Whisper speech-to-text, ollama-style model management, LLM briefs via Ollama",
   "author": "Igor Suvorov <hi@isuvorov.com> (https://github.com/isuvorov)",
   "private": false,

@@ -1,3 +1,10 @@
+# [0.1.0](https://github.com/isuvorov/brfly/compare/v0.0.2...v0.1.0) (2026-12-09)
+
+
+### Features
+
+* **serve:** answer the openai transcription api with gigaam loaded once, for litellm ([e2b85c9](https://github.com/isuvorov/brfly/commit/e2b85c9d9f9beb0d6767f33e4fe384fb07f2e427))
+
 ## [0.0.2](https://github.com/isuvorov/brfly/compare/v0.0.1...v0.0.2) (2026-12-08)
 
 
