@@ -51,3 +51,16 @@ export class SampleBuffer {
     }
   }
 }
+
+/**
+ * Samples a native model may be given: empty stays empty (the caller skips it), anything shorter
+ * than `min` gets silence appended. onnxruntime aborts the whole process — no JS exception, no
+ * catch — on an input too short for the encoder (GigaAM dies below ~100 samples), so nothing
+ * shorter ever reaches it.
+ */
+export function padSamples(samples: Float32Array, min: number): Float32Array {
+  if (samples.length === 0 || samples.length >= min) return samples;
+  const out = new Float32Array(min);
+  out.set(samples);
+  return out;
+}

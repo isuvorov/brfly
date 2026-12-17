@@ -4,7 +4,7 @@ import { pullModel } from '../models/modelStore.js';
 import { modelLocation, resolveModelName, SOUND_MODEL, SPEAKER_MODEL } from '../models/registry.js';
 import type { AnalysisOptions, AnalysisResult, SpeechSegment } from '../types.js';
 import { bytesToSamples, concatBytes } from './gigaam.js';
-import { SampleBuffer } from './sampleBuffer.js';
+import { padSamples, SampleBuffer } from './sampleBuffer.js';
 import { mergeSoundEvents, type WindowTags } from './soundEvents.js';
 import {
   clusterVoices,
@@ -139,9 +139,11 @@ export async function createAudioAnalyzer(
   }
 
   function tag(samples: Float32Array): WindowTags['tags'] {
-    if (!tagger) return [];
+    // A tail of a few samples would abort the process inside onnxruntime
+    const input = padSamples(samples, sr / 2);
+    if (!tagger || input.length === 0) return [];
     const stream = tagger.createStream();
-    stream.acceptWaveform({ samples, sampleRate: sr });
+    stream.acceptWaveform({ samples: input, sampleRate: sr });
     return tagger.compute(stream, TAGS_PER_WINDOW).map(({ name, prob }) => ({ name, prob }));
   }
 

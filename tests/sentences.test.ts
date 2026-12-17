@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { SampleBuffer } from '../src/stt/sampleBuffer.js';
+import { padSamples, SampleBuffer } from '../src/stt/sampleBuffer.js';
 import {
   carrySplitIndex,
   endsSentence,
@@ -191,5 +191,14 @@ describe('SampleBuffer', () => {
     // Clamped to what is held
     expect(Array.from(b.slice(0, 5))).toEqual([3, 4]);
     expect(Array.from(b.slice(7, 20))).toEqual([7]);
+  });
+});
+
+describe('padSamples', () => {
+  test('empty stays empty, short gets silence appended, long is untouched', () => {
+    expect(padSamples(new Float32Array(0), 8)).toHaveLength(0);
+    expect(Array.from(padSamples(Float32Array.from([1, 2]), 4))).toEqual([1, 2, 0, 0]);
+    const long = new Float32Array(10);
+    expect(padSamples(long, 4)).toBe(long);
   });
 });

@@ -11,7 +11,7 @@ import {
 import { pullModel } from '../models/modelStore.js';
 import { getGigaamModelPaths, resolveModelName } from '../models/registry.js';
 import type { GigaamModelPaths, GigaamRecognizer, ModelEntry, SpeechSegment } from '../types.js';
-import { SampleBuffer } from './sampleBuffer.js';
+import { padSamples, SampleBuffer } from './sampleBuffer.js';
 import { SentenceAssembler, type TimedToken, toTimedTokens } from './sentences.js';
 
 // Silero VAD consumes audio in fixed windows of this many samples
@@ -21,6 +21,8 @@ const VAD_PAD_BEFORE_SECONDS = 0.5;
 const VAD_PAD_AFTER_SECONDS = 0.3;
 // Raw audio kept for decoding: a piece, the carried tail before it, and slack
 const AUDIO_KEEP_SECONDS = VAD_BUFFER_SECONDS;
+// Shorter pieces get silence appended: the encoder aborts the process on too few frames
+const MIN_DECODE_SAMPLES = SPEECH_SAMPLE_RATE / 2;
 
 /** Pulls the GigaAM model and Silero VAD on first use; notices go to stderr so stdout stays clean. */
 export async function ensureGigaamModels(
@@ -110,9 +112,12 @@ export async function createGigaamRecognizer(
     });
 
     function decode(from: number, to: number): TimedToken[] {
-      const stream = recognizer.createStream();
       const start = Math.round(from * sr);
-      stream.acceptWaveform({ samples: audio.slice(start, Math.round(to * sr)), sampleRate: sr });
+      const samples = padSamples(audio.slice(start, Math.round(to * sr)), MIN_DECODE_SAMPLES);
+      // No audio at all (an empty track): nothing to decode, and onnxruntime would abort on it
+      if (samples.length === 0) return [];
+      const stream = recognizer.createStream();
+      stream.acceptWaveform({ samples, sampleRate: sr });
       recognizer.decode(stream);
       const result = recognizer.getResult(stream);
       return toTimedTokens(result.tokens ?? [], result.timestamps ?? [], start / sr);

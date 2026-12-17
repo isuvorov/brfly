@@ -549,3 +549,43 @@ describe('several models in one server', () => {
     expect(gigaam.seen).toHaveLength(0);
   });
 });
+
+describe.skipIf(!HAS_GIGAAM)(
+  'GigaAM on audio too short to decode (needs the model and ffmpeg)',
+  () => {
+    // onnxruntime aborts the process (not a JS exception) on an empty or few-sample input:
+    // one such upload took the server down for every request after it
+    test('an empty track and a few samples give no text and keep the process alive', async () => {
+      const { mkdtemp, rm } = await import('node:fs/promises');
+      const { tmpdir } = await import('node:os');
+      const { execa } = await import('execa');
+      const dir = await mkdtemp(join(tmpdir(), 'brfly-short-'));
+      try {
+        const make = async (name: string, seconds: string) => {
+          const file = join(dir, name);
+          await execa('ffmpeg', [
+            '-nostdin',
+            '-loglevel',
+            'error',
+            '-f',
+            'lavfi',
+            '-i',
+            'anullsrc=r=16000:cl=mono',
+            '-t',
+            seconds,
+            file,
+          ]);
+          return file;
+        };
+        const recognizer = await createGigaamRecognizer(GIGAAM_PATHS, 2);
+        for (const file of [await make('empty.wav', '0'), await make('tiny.wav', '0.002')]) {
+          const segments: SpeechSegment[] = [];
+          for await (const segment of recognizer.transcribe(file)) segments.push(segment);
+          expect(segments).toEqual([]);
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  },
+);
