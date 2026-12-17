@@ -1,4 +1,19 @@
-import { isTransducerModel, resolveModelName } from '../models/registry.js';
+import { accessSync, constants } from 'node:fs';
+import { delimiter, join } from 'node:path';
+import { DEFAULT_LANGUAGE } from '../config.js';
+import {
+  ensureWhisperModel,
+  findWhisperModel,
+  isModelInstalled,
+  pullModel,
+} from '../models/modelStore.js';
+import {
+  isTransducerModel,
+  modelAliases,
+  modelLocation,
+  resolveModelName,
+  servedName,
+} from '../models/registry.js';
 import {
   type AudioAnalyzer,
   createAudioAnalyzer,
@@ -7,9 +22,20 @@ import {
 import { createGigaamRecognizer, ensureGigaamModels } from '../stt/gigaam.js';
 import { createLlmRefiner, PRECISE_MODEL_SUFFIX, resolvePreciseConfig } from '../stt/llmCorrect.js';
 import { loadVoices } from '../stt/voices.js';
-import type { PreciseOptions, SpeechRefiner, SpeechSegment } from '../types.js';
-import { logError } from './logger.js';
-import { createSpeechService, type SpeechAnalyzer, type SpeechService } from './speechService.js';
+import { transcribeWhisperSegments } from '../stt/whisperSegments.js';
+import type {
+  ModelEntry,
+  PreciseOptions,
+  SpeechSegment,
+  SpeechTranscribeOptions,
+} from '../types.js';
+import { logError, logEvent } from './logger.js';
+import {
+  createSpeechService,
+  type SpeechAnalyzer,
+  type SpeechEngine,
+  type SpeechService,
+} from './speechService.js';
 
 /**
  * Speakers and sound events on demand: each model is pulled and loaded the first time a job
@@ -36,49 +62,172 @@ export function createLazyAnalyzer(modelsDir: string, threads: number): SpeechAn
 }
 
 export interface ServiceSetup extends PreciseOptions {
+  /** The default model: a request that names none gets it */
   model: string;
+  /** More models to serve, each loaded on its first request (BRFLY_MODELS) */
+  models?: readonly string[];
+  /** false: a model that is not installed is not served (a pod without egress); default true */
+  pull?: boolean;
   threads: number;
   modelsDir: string;
-  /** Load the model on the first job instead of now: `brfly mcp` must answer the handshake at once */
+  /** Load the default model on the first job instead of now: `brfly mcp` must answer the handshake at once */
   lazy?: boolean;
 }
 
-/**
- * The SpeechService a long-lived process runs: the model pulled if missing and loaded once,
- * plus `<family>-precise` (gigaam-precise) when an LLM is configured.
- */
-export async function createServiceFromSetup(setup: ServiceSetup): Promise<SpeechService> {
-  const entry = resolveModelName(setup.model);
-  if (!isTransducerModel(entry)) {
-    throw new Error(`brfly serves GigaAM and Parakeet models only, got ${entry.name}`);
-  }
+/** `whisper-cli` somewhere on PATH: whisper models are served only then */
+export function hasCommand(command: string, path = process.env.PATH ?? ''): boolean {
+  return path
+    .split(delimiter)
+    .filter(Boolean)
+    .some((dir) => {
+      try {
+        accessSync(join(dir, command), constants.X_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+}
 
-  const load = async () => {
-    const paths = await ensureGigaamModels(setup.modelsDir, entry);
-    return createGigaamRecognizer(paths, setup.threads);
-  };
-  let recognizer = setup.lazy ? undefined : load();
-  async function* transcribe(file: string): AsyncGenerator<SpeechSegment> {
-    recognizer ??= load();
-    // A failed load (no network for the pull) is retried by the next job
-    const loaded = await recognizer.catch((error) => {
-      recognizer = undefined;
+/**
+ * The catalog entries a setup asks for, the default first, each once. `gigaam-precise` in the
+ * list means gigaam (the variant comes with an LLM); a model that is not speech recognition is an error.
+ */
+export function plannedModels(model: string, models: readonly string[] = []): ModelEntry[] {
+  const out: ModelEntry[] = [];
+  for (const raw of [model, ...models]) {
+    const name = raw.trim();
+    if (!name) continue;
+    const entry = resolveModelName(
+      name.endsWith(PRECISE_MODEL_SUFFIX) ? name.slice(0, -PRECISE_MODEL_SUFFIX.length) : name,
+    );
+    if (!isTransducerModel(entry) && entry.engine !== 'whisper') {
+      throw new Error(`${entry.name} is not a speech recognition model`);
+    }
+    if (!out.some((e) => e.name === entry.name)) out.push(entry);
+  }
+  return out;
+}
+
+/** Comma- or space-separated model names, as BRFLY_MODELS and --models take them */
+export function parseModelList(value: string | readonly string[] | undefined): string[] {
+  const items = typeof value === 'string' ? [value] : (value ?? []);
+  return items
+    .flatMap((item) => item.split(/[\s,]+/))
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+/** A loader that runs once, and again after a failure (no network for the pull) */
+function once<T>(load: () => Promise<T>): () => Promise<T> {
+  let pending: Promise<T> | undefined;
+  return () => {
+    pending ??= load().catch((error) => {
+      pending = undefined;
       throw error;
     });
-    yield* loaded.transcribe(file);
+    return pending;
+  };
+}
+
+function transducerEngine(entry: ModelEntry, setup: ServiceSetup) {
+  const load = once(async () => {
+    const paths = await ensureGigaamModels(setup.modelsDir, entry);
+    return createGigaamRecognizer(paths, setup.threads);
+  });
+  async function* transcribe(file: string): AsyncGenerator<SpeechSegment> {
+    yield* (await load()).transcribe(file);
   }
-  if (recognizer) await recognizer;
+  return { load, transcribe };
+}
+
+/**
+ * whisper.cpp through whisper-cli, one run per job: Metal on Apple Silicon (the Homebrew build),
+ * CPU elsewhere. The model and the ggml Silero VAD (no looping on silence) are pulled on the
+ * first job; without the VAD it still runs.
+ */
+function whisperEngine(entry: ModelEntry, setup: ServiceSetup) {
+  const load = once(async () => {
+    const modelPath = await ensureWhisperModel(entry, setup.modelsDir);
+    const vad = resolveModelName('silero-vad:ggml');
+    const vadModelPath = await pullModel(vad, setup.modelsDir)
+      .then(() => modelLocation(vad, setup.modelsDir))
+      .catch((error) => {
+        logError('whisper runs without its VAD', error);
+        return undefined;
+      });
+    return { modelPath, vadModelPath };
+  });
+  async function* transcribe(
+    file: string,
+    options: SpeechTranscribeOptions = {},
+  ): AsyncGenerator<SpeechSegment> {
+    const loaded = await load();
+    const language = options.language?.trim() || DEFAULT_LANGUAGE;
+    yield* await transcribeWhisperSegments(file, {
+      ...loaded,
+      language,
+      threads: setup.threads,
+      signal: options.signal,
+    });
+  }
+  return { load, transcribe };
+}
+
+/** Why a planned model is left out of this process, or undefined when it is served */
+async function unavailable(entry: ModelEntry, setup: ServiceSetup): Promise<string | undefined> {
+  if (entry.engine === 'whisper' && !hasCommand('whisper-cli')) return 'no whisper-cli on PATH';
+  if (setup.pull === false) {
+    const installed =
+      entry.engine === 'whisper'
+        ? Boolean(await findWhisperModel(entry, setup.modelsDir))
+        : (await isModelInstalled(entry, setup.modelsDir)) &&
+          (await isModelInstalled(resolveModelName('silero-vad'), setup.modelsDir));
+    if (!installed) return `not installed, and pulling is off (brfly pull ${entry.name})`;
+  }
+  return undefined;
+}
+
+/**
+ * The SpeechService a long-lived process runs: every planned model that can run here, the
+ * default loaded now (or on the first job when lazy), the others on their first job, plus
+ * `<name>-precise` (gigaam-precise, parakeet-precise) when an LLM is configured.
+ */
+export async function createServiceFromSetup(setup: ServiceSetup): Promise<SpeechService> {
+  const planned = plannedModels(setup.model, setup.models);
+  const served: ModelEntry[] = [];
+  for (const entry of planned) {
+    const reason = await unavailable(entry, setup);
+    if (reason) logEvent('skipped', servedName(entry), reason);
+    else served.push(entry);
+  }
+  if (!served.length) {
+    throw new Error(`None of the models can be served here: ${planned.map(servedName).join(', ')}`);
+  }
 
   const precise = resolvePreciseConfig(setup);
-  const variants: Record<string, SpeechRefiner> = {};
-  if (precise) {
-    variants[`${entry.name.split(':')[0]}${PRECISE_MODEL_SUFFIX}`] =
-      await createLlmRefiner(precise);
+  const refine = precise ? await createLlmRefiner(precise) : undefined;
+  const engines: SpeechEngine[] = [];
+  let first: (() => Promise<unknown>) | undefined;
+  for (const entry of served) {
+    const name = servedName(entry);
+    const engine = isTransducerModel(entry)
+      ? transducerEngine(entry, setup)
+      : whisperEngine(entry, setup);
+    first ??= engine.load;
+    engines.push({
+      name,
+      aliases: modelAliases(entry),
+      transcribe: engine.transcribe,
+      // The LLM pass corrects GigaAM/Parakeet text; whisper has its own precise mode in batch
+      variants:
+        refine && isTransducerModel(entry) ? { [`${name}${PRECISE_MODEL_SUFFIX}`]: refine } : {},
+    });
   }
+  if (!setup.lazy && first) await first();
+
   return createSpeechService({
-    transcribe,
-    model: entry.name,
-    variants,
+    engines,
     analyze: createLazyAnalyzer(setup.modelsDir, setup.threads),
     onAnalysisError: (error) =>
       logError('Speakers/sounds skipped, the transcript went out without them', error),

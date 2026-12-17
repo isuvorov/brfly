@@ -157,7 +157,7 @@ Why GigaAM + LLM and not whisper for the precise tier: see [docs/benchmarks.md](
 
 ## Server, MCP, daemon
 
-`brfly serve` keeps GigaAM loaded and answers the OpenAI audio API (for [LiteLLM](https://docs.litellm.ai), the `openai` SDK, curl) and MCP, from one process with one model and one queue. `brfly mcp` is the same MCP over stdio, without a server. `brfly daemon` keeps the server running in the background on macOS. Full guide: [docs/server.md](docs/server.md).
+`brfly serve` keeps GigaAM (and any other model you list: Parakeet, whisper on Metal) loaded and answers the OpenAI audio API (for [LiteLLM](https://docs.litellm.ai), the `openai` SDK, curl) and MCP, from one process with one queue. `brfly mcp` is the same MCP over stdio, without a server. `brfly daemon` keeps the server running in the background on macOS. Full guide: [docs/server.md](docs/server.md).
 
 ```bash
 brfly serve                                   # http://127.0.0.1:8765, no key: localhost only
@@ -175,7 +175,7 @@ curl http://127.0.0.1:8765/v1/audio/transcriptions \
 
 | Endpoint | |
 |----------|---|
-| `POST /v1/audio/transcriptions` | multipart `file` (anything ffmpeg reads) and `model` (`gigaam`, or `gigaam-precise` for the precise tier); `response_format`: `json` (default), `text`, `srt`, `vtt`, `verbose_json`; optional `speakers` (`auto`, a number, `off`) and `events` (`true`) — off unless asked (or `brfly serve --speakers auto --events`); errors in the OpenAI shape |
+| `POST /v1/audio/transcriptions` | multipart `file` (anything ffmpeg reads) and `model` — any served name: `gigaam`, `gigaam-precise`, `parakeet`, `whisper`, … (`brfly serve --models parakeet,whisper`), `+speakers`/`+events` appended asks for speakers and sounds; an unknown name is a 404 `model_not_found`; `response_format`: `json` (default), `text`, `srt`, `vtt`, `verbose_json`; optional `speakers` (`auto`, a number, `off`) and `events` (`true`) — off unless asked (or `brfly serve --speakers auto --events`); errors in the OpenAI shape |
 | `GET /v1/models` | the loaded model, plus `gigaam-precise` when an LLM is configured |
 | `POST /mcp` | MCP over HTTP: `transcribe`, `list_models`, `status` (`/mcp/auth/<key>` for clients without headers) |
 | `GET /health`, `/__up/*` | open, for monitors and k8s probes; never logged |

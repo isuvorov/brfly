@@ -137,6 +137,14 @@ export function createMcpServer(options: McpServerOptions): McpServer {
   const { service } = options;
   const maxBytes = options.maxBytes ?? DEFAULT_SERVE_MAX_MB * 1024 * 1024;
   const probe = options.probeDuration ?? getVideoDuration;
+  const isServed = (name: string) => {
+    try {
+      service.resolve(name);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const server = new McpServer({ name: APP_NAME, version: APP_VERSION });
 
   server.registerTool(
@@ -148,7 +156,7 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         'voice messages, calls, meetings, hours long. Pass "path" for a file on the machine ' +
         `brfly runs on, or "url" for an http(s) link. Models: ${service.models.join(', ')}` +
         (service.variants.length
-          ? ` — "${service.variants[0]}" also fixes names and terms with an LLM (slower)`
+          ? ` — a "-precise" one also fixes names and terms with an LLM (slower)`
           : '') +
         '. Labels who speaks (S1, S2… or names of known voices) and marks music, laughter and other sounds. ' +
         'Returns plain text by default; "srt"/"vtt" keep the timing, "json" adds speakers and events.',
@@ -181,6 +189,8 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         if (Boolean(args.path) === Boolean(args.url)) {
           throw new Error('Pass exactly one of "path" or "url"');
         }
+        // An unknown model is refused before a download
+        service.resolve(args.model);
         const workDir = args.url ? await mkdtemp(join(tmpdir(), 'brfly-mcp-')) : undefined;
         try {
           const file = args.path
@@ -241,7 +251,7 @@ export function createMcpServer(options: McpServerOptions): McpServer {
             description: entry.description,
             sizeMb: Math.round(entry.sizeBytes / 1024 / 1024),
             installed: await isModelInstalled(entry, options.modelsDir),
-            served: entry.name === service.model,
+            served: isServed(entry.name),
           })),
         );
         return JSON.stringify({ served: service.models, models });

@@ -22,10 +22,14 @@ export { createMcpServer, type McpServerOptions } from './server/mcpServer.js';
 export { renderMetrics } from './server/metrics.js';
 export {
   createSpeechService,
+  type ResolvedModel,
+  resolveModel,
+  type SpeechEngine,
   type SpeechJob,
   type SpeechResult,
   type SpeechService,
   type SpeechStats,
+  UnknownModelError,
 } from './server/speechService.js';
 export {
   createTranscriptionHandler,

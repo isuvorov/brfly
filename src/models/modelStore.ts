@@ -165,6 +165,19 @@ export async function listInstalledModels(
   return result;
 }
 
+/** Path to an installed whisper .bin (brfly's models dir, then other known dirs), or undefined */
+export async function findWhisperModel(
+  entry: ModelEntry,
+  modelsDir: string,
+  searchDirs: readonly string[] = MODEL_SEARCH_DIRS,
+): Promise<string | undefined> {
+  for (const dir of [modelsDir, ...searchDirs]) {
+    const candidate = modelLocation(entry, dir);
+    if (await fileExists(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 /**
  * Path to a whisper .bin: brfly's models dir first, then other known dirs,
  * otherwise it is pulled (like `ollama run` pulls a missing model).
@@ -175,10 +188,8 @@ export async function ensureWhisperModel(
   searchDirs: readonly string[] = MODEL_SEARCH_DIRS,
   notify: Notify = toStderr,
 ): Promise<string> {
-  for (const dir of [modelsDir, ...searchDirs]) {
-    const candidate = modelLocation(entry, dir);
-    if (await fileExists(candidate)) return candidate;
-  }
+  const found = await findWhisperModel(entry, modelsDir, searchDirs);
+  if (found) return found;
   await pullModel(entry, modelsDir, notify);
   return modelLocation(entry, modelsDir);
 }

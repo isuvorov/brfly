@@ -24,7 +24,7 @@ import {
   stripAnsi,
   yellow,
 } from '../server/logger.js';
-import { createServiceFromSetup } from '../server/runtime.js';
+import { createServiceFromSetup, parseModelList } from '../server/runtime.js';
 import { startTranscriptionServer } from '../server/transcriptionServer.js';
 import { loadUserConfig } from '../settings/load.js';
 import type { ServeOptions, TranscriptionRequestLog } from '../types.js';
@@ -61,8 +61,20 @@ export function parseServeArgs(
       alias: 'm',
       type: 'string',
       description:
-        'GigaAM or Parakeet model, pulled on first use (env BRFLY_MODEL; see: brfly list -a)',
+        'Default model: a request that names none gets it (env BRFLY_MODEL; see: brfly list -a)',
       default: env.BRFLY_MODEL || DEFAULT_SPEECH_MODEL,
+    })
+    .option('models', {
+      type: 'string',
+      description:
+        'More models to serve, chosen by the request\'s "model", each loaded on first use: gigaam,parakeet,whisper:turbo (env BRFLY_MODELS)',
+      default: env.BRFLY_MODELS || '',
+    })
+    .option('pull', {
+      type: 'boolean',
+      description:
+        'Pull a missing model on its first request; --no-pull serves installed models only (env BRFLY_PULL=0)',
+      default: !['0', 'false', 'no', 'off'].includes((env.BRFLY_PULL ?? '').toLowerCase()),
     })
     .option('threads', {
       alias: 't',
@@ -101,6 +113,8 @@ export function parseServeArgs(
     host: argv.host,
     port: argv.port,
     model: argv.model,
+    models: parseModelList(argv.models),
+    pull: argv.pull,
     threads: argv.threads,
     modelsDir: argv.modelsDir,
     apiKey: argv.apiKey || env.BRFLY_API_KEY || undefined,
@@ -151,7 +165,12 @@ export async function runServe(opts: ServeOptions): Promise<void> {
 
   const config = loadUserConfig();
   if (!isInteractive)
-    logEvent('loading', opts.model, `${opts.threads} threads`, `pid ${process.pid}`);
+    logEvent(
+      'loading',
+      [opts.model, ...(opts.models ?? [])].join(', '),
+      `${opts.threads} threads`,
+      `pid ${process.pid}`,
+    );
   const service = await createServiceFromSetup(opts);
   const daemon = process.env.BRFLY_DAEMON === '1';
   const server = await startTranscriptionServer({

@@ -1,7 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import { CancelledError } from '../src/server/errors.js';
 import { renderMetrics } from '../src/server/metrics.js';
-import { createSpeechService, variantName } from '../src/server/speechService.js';
+import {
+  createSpeechService,
+  resolveModel,
+  UnknownModelError,
+  variantName,
+} from '../src/server/speechService.js';
 import type { SpeechSegment } from '../src/types.js';
 
 const SEGMENTS: SpeechSegment[] = [
@@ -154,5 +159,107 @@ describe('renderMetrics', () => {
     expect(text).toContain('brfly_http_requests_total{route="transcriptions",status="200"} 3');
     expect(text).toContain('brfly_http_requests_total{route="mcp",status="401"} 1');
     expect(text.endsWith('\n')).toBe(true);
+  });
+});
+
+describe('resolveModel', () => {
+  const table = {
+    engines: [
+      { name: 'gigaam', aliases: ['gigaam:v4'], variants: ['gigaam-precise'] },
+      { name: 'parakeet', aliases: ['parakeet:v3'], variants: [] },
+      { name: 'whisper:turbo', aliases: ['whisper:large-v3-turbo'], variants: [] },
+    ],
+  };
+
+  test('picks the named model, an alias, a variant, or the default for no name', () => {
+    expect(resolveModel('parakeet', table)).toMatchObject({
+      model: 'parakeet',
+      engine: 'parakeet',
+    });
+    expect(resolveModel('openai/gigaam:v4', table).model).toBe('gigaam');
+    expect(resolveModel('Gigaam:latest', table).model).toBe('gigaam');
+    expect(resolveModel('gigaam-precise', table)).toMatchObject({
+      engine: 'gigaam',
+      variant: 'gigaam-precise',
+    });
+    expect(resolveModel('whisper:large-v3-turbo', table).model).toBe('whisper:turbo');
+    expect(resolveModel('', table).model).toBe('gigaam');
+    expect(resolveModel(undefined, table).model).toBe('gigaam');
+  });
+
+  test('+speakers and +events ask for the analysis', () => {
+    expect(resolveModel('openai/gigaam-precise+speakers+events', table)).toMatchObject({
+      model: 'gigaam-precise',
+      analysis: { speakers: true, events: true },
+    });
+    expect(resolveModel('parakeet+events', table).analysis).toEqual({ events: true });
+  });
+
+  test('an unknown name or modifier is refused, never answered by the default', () => {
+    expect(() => resolveModel('whisper', table)).toThrow(UnknownModelError);
+    expect(() => resolveModel('parakeet-precise', table)).toThrow(
+      /Available: gigaam, gigaam-precise, parakeet, whisper:turbo/,
+    );
+    expect(() => resolveModel('gigaam+karaoke', table)).toThrow(UnknownModelError);
+  });
+});
+
+describe('createSpeechService with several engines', () => {
+  function engine(name: string, text: string) {
+    const calls: Array<{ file: string; language?: string }> = [];
+    async function* transcribe(
+      file: string,
+      options: { language?: string } = {},
+    ): AsyncGenerator<SpeechSegment> {
+      calls.push({ file, language: options.language });
+      yield { start: 0, end: 1, text };
+    }
+    return { name, transcribe, calls };
+  }
+
+  test('routes each job to its model and shares one queue', async () => {
+    const gigaam = engine('gigaam', 'гигаам');
+    const parakeet = engine('parakeet', 'parakeet');
+    const service = createSpeechService({
+      engines: [
+        { ...gigaam, aliases: ['gigaam:v4'] },
+        { ...parakeet, aliases: ['parakeet:v3'] },
+      ],
+    });
+    expect(service.models).toEqual(['gigaam', 'parakeet']);
+    const [a, b, c] = await Promise.all([
+      service.run({ file: 'a', model: 'parakeet', source: 'openai', language: 'en' }),
+      service.run({ file: 'b', model: 'gigaam:v4', source: 'openai' }),
+      service.run({ file: 'c', source: 'mcp' }),
+    ]);
+    expect([a.model, b.model, c.model]).toEqual(['parakeet', 'gigaam', 'gigaam']);
+    expect(a.segments[0].text).toBe('parakeet');
+    expect(parakeet.calls).toEqual([{ file: 'a', language: 'en' }]);
+    expect(gigaam.calls.map((call) => call.file)).toEqual(['b', 'c']);
+    expect(service.stats().models).toEqual(['gigaam', 'parakeet']);
+  });
+
+  test('an unknown model is refused before it is counted or queued', async () => {
+    const gigaam = engine('gigaam', 'x');
+    const service = createSpeechService({ engines: [gigaam] });
+    await expect(service.run({ file: 'a', model: 'parakeet', source: 'openai' })).rejects.toThrow(
+      UnknownModelError,
+    );
+    expect(gigaam.calls).toHaveLength(0);
+    expect(service.stats().byModel).toEqual({});
+  });
+
+  test('+speakers in the name runs the analysis', async () => {
+    const asked: unknown[] = [];
+    const service = createSpeechService({
+      engines: [engine('gigaam', 'x')],
+      analyze: async (_file, segments, options) => {
+        asked.push(options);
+        return { segments, speakers: [], events: [] };
+      },
+    });
+    await service.run({ file: 'a', model: 'gigaam', source: 'openai' });
+    await service.run({ file: 'a', model: 'gigaam+speakers', source: 'openai' });
+    expect(asked).toEqual([{ speakers: true, events: false }]);
   });
 });

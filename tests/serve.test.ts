@@ -76,6 +76,17 @@ describe('parseServeArgs', () => {
     expect(opts.threads).toBeGreaterThan(0);
   });
 
+  test('--models / BRFLY_MODELS and --no-pull / BRFLY_PULL', () => {
+    expect(parseServeArgs(['serve'], {})).toMatchObject({ models: [], pull: true });
+    expect(
+      parseServeArgs(['serve'], { BRFLY_MODELS: 'parakeet,whisper:turbo', BRFLY_PULL: '0' }),
+    ).toMatchObject({ models: ['parakeet', 'whisper:turbo'], pull: false });
+    expect(parseServeArgs(['serve', '--models', 'parakeet', '--no-pull'], {})).toMatchObject({
+      models: ['parakeet'],
+      pull: false,
+    });
+  });
+
   test('parses options; the flag wins over BRFLY_API_KEY', () => {
     const opts = parseServeArgs(
       [
@@ -188,7 +199,7 @@ describe('createTranscriptionHandler', () => {
   test('also serves the path without /v1', async () => {
     const handle = createTranscriptionHandler({
       transcribe: fakeTranscriber().transcribe,
-      model: 'm',
+      model: 'gigaam:v4',
     });
     const request = new Request('http://brfly.test/audio/transcriptions', {
       method: 'POST',
@@ -200,7 +211,7 @@ describe('createTranscriptionHandler', () => {
   test('text, srt and vtt formats', async () => {
     const handle = createTranscriptionHandler({
       transcribe: fakeTranscriber().transcribe,
-      model: 'm',
+      model: 'gigaam:v4',
     });
     expect(await (await handle(post(upload({ response_format: 'text' })))).text()).toBe(
       'Привет, Гриша.\n\nКак дела?\n',
@@ -218,7 +229,7 @@ describe('createTranscriptionHandler', () => {
   test('verbose_json has segments, duration and language', async () => {
     const handle = createTranscriptionHandler({
       transcribe: fakeTranscriber().transcribe,
-      model: 'm',
+      model: 'gigaam:v4',
     });
     const body = await (
       await handle(post(upload({ response_format: 'verbose_json', language: 'en' })))
@@ -238,7 +249,7 @@ describe('createTranscriptionHandler', () => {
   test('silence gives an empty transcript', async () => {
     const handle = createTranscriptionHandler({
       transcribe: fakeTranscriber([]).transcribe,
-      model: 'm',
+      model: 'gigaam:v4',
     });
     expect(await (await handle(post(upload()))).json()).toEqual({ text: '' });
   });
@@ -246,7 +257,7 @@ describe('createTranscriptionHandler', () => {
   test('requires the API key when one is set', async () => {
     const handle = createTranscriptionHandler({
       transcribe: fakeTranscriber().transcribe,
-      model: 'm',
+      model: 'gigaam:v4',
       apiKey: 'secret',
     });
     const denied = await handle(post(upload()));
@@ -260,7 +271,7 @@ describe('createTranscriptionHandler', () => {
 
   test('rejects bad requests in the OpenAI error shape', async () => {
     const fake = fakeTranscriber();
-    const handle = createTranscriptionHandler({ transcribe: fake.transcribe, model: 'm' });
+    const handle = createTranscriptionHandler({ transcribe: fake.transcribe, model: 'gigaam:v4' });
 
     const noFile = await handle(post(upload({}, null)));
     expect(noFile.status).toBe(400);
@@ -276,7 +287,7 @@ describe('createTranscriptionHandler', () => {
     const fake = fakeTranscriber();
     const handle = createTranscriptionHandler({
       transcribe: fake.transcribe,
-      model: 'm',
+      model: 'gigaam:v4',
       maxBytes: 100,
     });
     const response = await handle(post(upload({}, new File([new Uint8Array(500)], 'big.ogg'))));
@@ -287,7 +298,7 @@ describe('createTranscriptionHandler', () => {
   test('an undecodable upload is a 400, any other failure a 500', async () => {
     const failing = (message: string) =>
       createTranscriptionHandler({
-        model: 'm',
+        model: 'gigaam:v4',
         // biome-ignore lint/correctness/useYield: fails before the first phrase
         transcribe: async function* () {
           throw new Error(message);
@@ -303,7 +314,7 @@ describe('createTranscriptionHandler', () => {
 
   test('ignores a path-like file name when naming the temp file', async () => {
     const fake = fakeTranscriber();
-    const handle = createTranscriptionHandler({ transcribe: fake.transcribe, model: 'm' });
+    const handle = createTranscriptionHandler({ transcribe: fake.transcribe, model: 'gigaam:v4' });
     await handle(post(upload({}, new File(['x'], '../../etc/passwd'))));
     expect(fake.seen[0].file).toMatch(/brfly-serve-[^/]+\/input$/);
   });
@@ -331,7 +342,7 @@ describe('createTranscriptionHandler', () => {
     let running = 0;
     let peak = 0;
     const handle = createTranscriptionHandler({
-      model: 'm',
+      model: 'gigaam:v4',
       transcribe: async function* () {
         running += 1;
         peak = Math.max(peak, running);
@@ -349,7 +360,7 @@ describe('createTranscriptionHandler', () => {
     const entries: TranscriptionRequestLog[] = [];
     const handle = createTranscriptionHandler({
       transcribe: fakeTranscriber().transcribe,
-      model: 'm',
+      model: 'gigaam:v4',
       onRequest: (entry) => entries.push(entry),
     });
     await handle(post(upload()));
@@ -485,5 +496,56 @@ describe('speakers and sound events over the OpenAI endpoint', () => {
     expect(asked).toEqual([{ speakers: true, events: false }]);
     const bad = await handle(post(upload({ speakers: 'lots' })));
     expect(bad.status).toBe(400);
+  });
+});
+
+describe('several models in one server', () => {
+  function engine(name: string) {
+    const seen: string[] = [];
+    async function* transcribe(file: string): AsyncGenerator<SpeechSegment> {
+      seen.push(file);
+      yield { start: 0, end: 1, text: name };
+    }
+    return { name, transcribe, seen };
+  }
+  const text = (model: string) => {
+    const f = new FormData();
+    f.append('file', new File(['OggS-fake'], 'voice.ogg'));
+    f.append('model', model);
+    f.append('response_format', 'text');
+    return f;
+  };
+
+  test('answers each model with its own recognizer and lists them all', async () => {
+    const gigaam = engine('gigaam');
+    const parakeet = engine('parakeet');
+    const handle = createTranscriptionHandler({
+      service: createSpeechService({ engines: [gigaam, parakeet] }),
+    });
+    expect(await (await handle(post(text('parakeet')))).text()).toBe('parakeet\n');
+    expect(await (await handle(post(text('openai/gigaam')))).text()).toBe('gigaam\n');
+    const models = await (await handle(new Request('http://brfly.test/v1/models'))).json();
+    expect(models.data.map((m: { id: string }) => m.id)).toEqual(['gigaam', 'parakeet']);
+    const health = await (await handle(new Request('http://brfly.test/health'))).json();
+    expect(health.models).toEqual(['gigaam', 'parakeet']);
+    const root = await (await handle(new Request('http://brfly.test/'))).json();
+    expect(root.models).toEqual(['gigaam', 'parakeet']);
+  });
+
+  test('an unknown model is a fast OpenAI 404, the upload never reaches a recognizer', async () => {
+    const gigaam = engine('gigaam');
+    const handle = createTranscriptionHandler({
+      service: createSpeechService({ engines: [gigaam] }),
+    });
+    const response = await handle(post(text('whisper')));
+    expect(response.status).toBe(404);
+    const body = await response.json();
+    expect(body.error).toMatchObject({
+      type: 'invalid_request_error',
+      code: 'model_not_found',
+      param: 'model',
+    });
+    expect(body.error.message).toContain('"whisper" is not served here. Available: gigaam');
+    expect(gigaam.seen).toHaveLength(0);
   });
 });

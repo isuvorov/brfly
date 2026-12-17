@@ -17,13 +17,18 @@ import { CancelledError, errorMessage } from './errors.js';
 import { logError } from './logger.js';
 import { describeMcpRequest, extractPathKey, handleMcpRequest, isMcpPath } from './mcpHttp.js';
 import { countRequest, type HttpCounters, renderMetrics } from './metrics.js';
-import { createSpeechService, type SpeechResult, type SpeechService } from './speechService.js';
+import {
+  createSpeechService,
+  type SpeechResult,
+  type SpeechService,
+  UnknownModelError,
+} from './speechService.js';
 
 /**
- * brfly's HTTP face. One process, one loaded model, several doors:
+ * brfly's HTTP face. One process, one queue, the served models, several doors:
  *
  *   POST /v1/audio/transcriptions   OpenAI audio API (LiteLLM, the openai SDK, curl)
- *   GET  /v1/models                 the served model and its variants (gigaam-precise)
+ *   GET  /v1/models                 every served model and variant (gigaam, gigaam-precise, parakeet, whisper)
  *   POST /mcp                       MCP over streamable HTTP; /mcp/auth/<key> for header-less clients
  *   GET  /health                    liveness + queue; pid and log files for a caller with the key
  *   GET  /__up/<anything>           uptime-monitor probe: answered, never logged
@@ -47,9 +52,16 @@ class HttpError extends Error {
     readonly status: number,
     message: string,
     readonly type = 'invalid_request_error',
+    readonly code: string | null = null,
   ) {
     super(message);
   }
+}
+
+function toHttpError(error: unknown): unknown {
+  return error instanceof UnknownModelError
+    ? new HttpError(404, error.message, 'invalid_request_error', 'model_not_found')
+    : error;
 }
 
 function json(status: number, body: unknown): Response {
@@ -62,7 +74,12 @@ function json(status: number, body: unknown): Response {
 /** The OpenAI error shape, so clients show the message instead of a generic failure */
 function errorResponse(error: HttpError): Response {
   return json(error.status, {
-    error: { message: error.message, type: error.type, param: null, code: null },
+    error: {
+      message: error.message,
+      type: error.type,
+      param: error.code === 'model_not_found' ? 'model' : null,
+      code: error.code,
+    },
   });
 }
 
@@ -175,7 +192,16 @@ export function createTranscriptionHandler(
     if (!RESPONSE_FORMATS.includes(format)) {
       throw new HttpError(400, `response_format must be one of: ${RESPONSE_FORMATS.join(', ')}`);
     }
-    const language = String(form.get('language') ?? '') || 'ru';
+    const requestedLanguage = String(form.get('language') ?? '').trim();
+    const language = requestedLanguage || 'ru';
+    // A model this server does not serve is refused before the upload is even saved: LiteLLM
+    // goes to its fallback on the 404 instead of getting the default model's answer
+    const model = String(form.get('model') ?? '');
+    try {
+      service.resolve(model);
+    } catch (error) {
+      throw toHttpError(error);
+    }
 
     const workDir = await mkdtemp(join(tmpdir(), 'brfly-serve-'));
     try {
@@ -196,8 +222,9 @@ export function createTranscriptionHandler(
       }
       const result = await service.run({
         file: inputFile,
-        model: String(form.get('model') ?? ''),
+        model,
         source: 'openai',
+        language: requestedLanguage || undefined,
         signal: request.signal,
         analysis,
       });
@@ -232,6 +259,7 @@ export function createTranscriptionHandler(
       app: APP_NAME,
       version: APP_VERSION,
       model: service.model,
+      models: service.models,
       ...(service.variants.length ? { variants: service.variants } : {}),
       busy: stats.busy,
       queued: stats.queued,

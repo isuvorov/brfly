@@ -36,6 +36,27 @@ describe('config file', () => {
     ]);
   });
 
+  test('models, pull, speakers and events for brfly serve', () => {
+    const config = parseUserConfig(
+      JSON.stringify({
+        models: ['parakeet', 'whisper:turbo'],
+        pull: false,
+        speakers: 'auto',
+        events: true,
+      }),
+      'c.json',
+    );
+    expect(toEnvironment(config)).toEqual([
+      { name: 'BRFLY_MODELS', value: 'parakeet,whisper:turbo' },
+      { name: 'BRFLY_PULL', value: '0' },
+      { name: 'BRFLY_SPEAKERS', value: 'auto' },
+      { name: 'BRFLY_EVENTS', value: '1' },
+    ]);
+    expect(toEnvironment(parseUserConfig('{"speakers": false}', 'c.json'))).toEqual([
+      { name: 'BRFLY_SPEAKERS', value: 'off' },
+    ]);
+  });
+
   test('a typo is an error, not silence', () => {
     expect(() => parseUserConfig('{"prot": 1}', 'c.json')).toThrow('c.json is invalid');
     expect(() => parseUserConfig('{', 'c.json')).toThrow('not valid JSON');

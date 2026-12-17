@@ -261,7 +261,17 @@ export interface GigaamRecognizer {
 }
 
 /** Turns a media file on disk into recognized phrases; the server's only dependency on a model */
-export type SpeechTranscriber = (inputFile: string) => AsyncIterable<SpeechSegment>;
+export type SpeechTranscriber = (
+  inputFile: string,
+  options?: SpeechTranscribeOptions,
+) => AsyncIterable<SpeechSegment>;
+
+export interface SpeechTranscribeOptions {
+  /** Language hint; whisper uses it, GigaAM/Parakeet ignore it */
+  language?: string;
+  /** The caller went away: stop (whisper-cli is killed, GigaAM stops at the next phrase) */
+  signal?: AbortSignal;
+}
 
 /** A second pass over recognized phrases, e.g. LLM correction for `gigaam-precise` */
 export type SpeechRefiner = (segments: SpeechSegment[]) => Promise<SpeechSegment[]>;
@@ -324,7 +334,12 @@ export interface PreciseOptions {
 export interface ServeOptions extends PreciseOptions, AnalysisOptions {
   host: string;
   port: number;
+  /** The default model */
   model: string;
+  /** More models to serve (BRFLY_MODELS) */
+  models?: string[];
+  /** Pull a missing model on its first request (default true) */
+  pull?: boolean;
   threads: number;
   modelsDir: string;
   apiKey?: string;

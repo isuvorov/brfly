@@ -219,3 +219,28 @@ export function getGigaamModelPaths(
     featureDim: files.featureDim,
   };
 }
+
+/**
+ * The name a server lists a model under and LiteLLM sends: its alias when it has one
+ * (gigaam:v4 → gigaam, parakeet:v3 → parakeet, whisper:large-v3 → whisper,
+ * whisper:large-v3-turbo → whisper:turbo), otherwise its catalog name (gigaam:v3)
+ */
+export function servedName(entry: ModelEntry): string {
+  const aliases = Object.entries(MODEL_ALIASES)
+    .filter(([, target]) => target === entry.name)
+    .map(([alias]) => alias)
+    .sort((a, b) => a.length - b.length);
+  return aliases[0] ?? entry.name;
+}
+
+/** Every other name a request may use for the model: the catalog name and the remaining aliases */
+export function modelAliases(entry: ModelEntry): string[] {
+  const served = servedName(entry);
+  const names = [
+    entry.name,
+    ...Object.entries(MODEL_ALIASES)
+      .filter(([, target]) => target === entry.name)
+      .map(([alias]) => alias),
+  ];
+  return [...new Set(names)].filter((name) => name !== served);
+}

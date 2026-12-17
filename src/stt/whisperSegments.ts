@@ -13,6 +13,8 @@ export interface WhisperRunOptions {
   vadModelPath?: string;
   /** false runs on CPU only (`--no-gpu`) */
   gpu?: boolean;
+  /** Kills ffmpeg / whisper-cli when the caller went away */
+  signal?: AbortSignal;
 }
 
 function parseSrtTime(value: string): number {
@@ -70,20 +72,26 @@ export async function transcribeWhisperSegments(
   try {
     const wavFile = join(workDir, 'audio.wav');
     const outBase = join(workDir, 'audio');
-    await execa('ffmpeg', [
-      '-nostdin',
-      '-loglevel',
-      'error',
-      '-i',
-      inputFile,
-      '-vn',
-      '-ac',
-      '1',
-      '-ar',
-      String(SPEECH_SAMPLE_RATE),
-      wavFile,
-    ]);
-    await execa('whisper-cli', whisperCliArgs(opts, [wavFile], outBase));
+    await execa(
+      'ffmpeg',
+      [
+        '-nostdin',
+        '-loglevel',
+        'error',
+        '-i',
+        inputFile,
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        String(SPEECH_SAMPLE_RATE),
+        wavFile,
+      ],
+      { cancelSignal: opts.signal },
+    );
+    await execa('whisper-cli', whisperCliArgs(opts, [wavFile], outBase), {
+      cancelSignal: opts.signal,
+    });
     return parseSrtSegments(await readFile(`${outBase}.srt`, 'utf-8'));
   } finally {
     await rm(workDir, { recursive: true, force: true });

@@ -19,7 +19,25 @@ export const userConfigSchema = z
       .string()
       .min(1)
       .optional()
-      .describe('Speech model to serve (BRFLY_MODEL). Default gigaam'),
+      .describe('Default speech model (BRFLY_MODEL). Default gigaam'),
+    models: z
+      .array(z.string().min(1))
+      .optional()
+      .describe(
+        'More models brfly serve answers, picked by the request\'s "model" (BRFLY_MODELS): ["parakeet", "whisper:turbo"]',
+      ),
+    pull: z
+      .boolean()
+      .optional()
+      .describe('Pull a missing model on its first request (BRFLY_PULL). false: installed only'),
+    speakers: z
+      .union([z.boolean(), z.literal('auto'), z.number().int().min(2).max(20)])
+      .optional()
+      .describe('Label speakers in every brfly serve answer (BRFLY_SPEAKERS): auto, N or false'),
+    events: z
+      .boolean()
+      .optional()
+      .describe('Mark music, laughter and other sounds in every answer (BRFLY_EVENTS)'),
     threads: z.number().int().min(1).optional().describe('CPU threads (BRFLY_THREADS)'),
     maxMb: z
       .number()
@@ -68,6 +86,19 @@ export function toEnvironment(config: UserConfig): Array<{ name: string; value: 
     ['BRFLY_PORT', config.port],
     ['BRFLY_API_KEY', config.apiKey],
     ['BRFLY_MODEL', config.model],
+    ['BRFLY_MODELS', config.models?.join(',')],
+    ['BRFLY_PULL', config.pull === undefined ? undefined : config.pull ? '1' : '0'],
+    [
+      'BRFLY_SPEAKERS',
+      config.speakers === undefined
+        ? undefined
+        : config.speakers === true
+          ? 'auto'
+          : config.speakers === false
+            ? 'off'
+            : config.speakers,
+    ],
+    ['BRFLY_EVENTS', config.events === undefined ? undefined : config.events ? '1' : '0'],
     ['BRFLY_THREADS', config.threads],
     ['BRFLY_MAX_MB', config.maxMb],
     ['BRFLY_MODELS_DIR', config.modelsDir],

@@ -37,8 +37,7 @@ export function mcpStdioConfig(): object {
 /** model_list entries for LiteLLM's proxy config, one per served model */
 export function litellmModelList(url: string, models: string[]): string {
   const lines = ['model_list:'];
-  for (const model of models) {
-    const name = model.split(':')[0];
+  for (const name of models) {
     lines.push(
       `  - model_name: ${name}`,
       '    litellm_params:',

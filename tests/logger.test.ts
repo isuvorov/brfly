@@ -97,10 +97,11 @@ describe('banner snippets', () => {
   });
 
   test('LiteLLM model_list per served model', () => {
-    const yaml = litellmModelList('http://m1:8765', ['gigaam:v4', 'gigaam-precise']);
+    const yaml = litellmModelList('http://m1:8765', ['gigaam', 'gigaam-precise', 'whisper:turbo']);
     expect(yaml).toContain('  - model_name: gigaam\n');
     expect(yaml).toContain('      model: openai/gigaam-precise\n');
     expect(yaml).toContain('      api_base: http://m1:8765/v1\n');
+    expect(yaml).toContain('      model: openai/whisper:turbo\n');
     expect(yaml).toContain('mode: audio_transcription');
   });
 });

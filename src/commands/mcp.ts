@@ -5,13 +5,14 @@ import { DEFAULT_SERVE_MAX_MB, MCP_COMMAND, SPEECH_MODELS_DIR } from '../config.
 import { DEFAULT_SPEECH_MODEL } from '../models/registry.js';
 import { installProcessGuards } from '../server/guards.js';
 import { createMcpServer } from '../server/mcpServer.js';
-import { createServiceFromSetup } from '../server/runtime.js';
+import { createServiceFromSetup, parseModelList } from '../server/runtime.js';
 import type { PreciseOptions } from '../types.js';
 import { PRECISE_ARG_OPTIONS, pickPreciseArgs } from './preciseArgs.js';
 import { DEFAULT_THREADS } from './quickText.js';
 
 export interface McpOptions extends PreciseOptions {
   model: string;
+  models: string[];
   threads: number;
   modelsDir: string;
   maxMb: number;
@@ -34,8 +35,14 @@ export function parseMcpArgs(
     .option('model', {
       alias: 'm',
       type: 'string',
-      description: 'GigaAM or Parakeet model (env BRFLY_MODEL)',
+      description: 'Default model (env BRFLY_MODEL)',
       default: env.BRFLY_MODEL || DEFAULT_SPEECH_MODEL,
+    })
+    .option('models', {
+      type: 'string',
+      description:
+        'More models the transcribe tool may use: gigaam,parakeet,whisper (env BRFLY_MODELS)',
+      default: env.BRFLY_MODELS || '',
     })
     .option('threads', {
       alias: 't',
@@ -61,6 +68,7 @@ export function parseMcpArgs(
     .parseSync();
   return {
     model: argv.model,
+    models: parseModelList(argv.models),
     threads: argv.threads,
     modelsDir: argv.modelsDir,
     maxMb: argv.maxMb,
