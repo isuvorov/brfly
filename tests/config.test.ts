@@ -55,3 +55,11 @@ describe('config', () => {
     expect(MODEL_SEARCH_DIRS).toContain('/opt/homebrew/share/whisper-cpp');
   });
 });
+
+describe('MODEL_SEARCH_DIRS', () => {
+  test('includes the Handy dictation app models dir', () => {
+    expect(
+      MODEL_SEARCH_DIRS.some((dir) => dir.endsWith('Application Support/com.pais.handy/models')),
+    ).toBe(true);
+  });
+});

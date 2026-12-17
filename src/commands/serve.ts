@@ -1,16 +1,35 @@
 import { existsSync } from 'node:fs';
 import yargs from 'yargs';
 import {
+  APP_VERSION,
   DEFAULT_SERVE_HOST,
   DEFAULT_SERVE_MAX_MB,
   DEFAULT_SERVE_PORT,
   SERVE_COMMAND,
   SPEECH_MODELS_DIR,
 } from '../config.js';
-import { DEFAULT_SPEECH_MODEL, resolveModelName } from '../models/registry.js';
+import { logFiles, runLogs } from '../daemon/logs.js';
+import { probePort } from '../daemon/ops.js';
+import { DEFAULT_SPEECH_MODEL } from '../models/registry.js';
+import { printBanner } from '../server/banner.js';
+import { installProcessGuards } from '../server/guards.js';
+import {
+  dim,
+  formatRequestLine,
+  isInteractive,
+  logEvent,
+  logRequest,
+  print,
+  startRequestBox,
+  stripAnsi,
+  yellow,
+} from '../server/logger.js';
+import { createServiceFromSetup } from '../server/runtime.js';
 import { startTranscriptionServer } from '../server/transcriptionServer.js';
-import { createGigaamRecognizer, ensureGigaamModels } from '../stt/gigaam.js';
+import { loadUserConfig } from '../settings/load.js';
 import type { ServeOptions, TranscriptionRequestLog } from '../types.js';
+import { analysisArgOptions, pickAnalysisArgs } from './analysisArgs.js';
+import { PRECISE_ARG_OPTIONS, pickPreciseArgs } from './preciseArgs.js';
 import { DEFAULT_THREADS } from './quickText.js';
 
 /** `brfly serve` — an existing path named `serve` keeps the batch mode, like `brfly t` */
@@ -25,7 +44,7 @@ export function parseServeArgs(
   const argv = yargs(args.slice(1))
     .scriptName('brfly serve')
     .usage(
-      '$0 [options]\n\nOpenAI-compatible speech-to-text server: POST /v1/audio/transcriptions (e.g. behind LiteLLM)',
+      '$0 [options]\n\nSpeech-to-text server: OpenAI /v1/audio/transcriptions (LiteLLM), MCP at /mcp, /health, /metrics.\nIn the background on macOS: brfly daemon',
     )
     .option('host', {
       type: 'string',
@@ -41,14 +60,15 @@ export function parseServeArgs(
     .option('model', {
       alias: 'm',
       type: 'string',
-      description: 'GigaAM model, pulled on first use (see: brfly list -a)',
-      default: DEFAULT_SPEECH_MODEL,
+      description:
+        'GigaAM or Parakeet model, pulled on first use (env BRFLY_MODEL; see: brfly list -a)',
+      default: env.BRFLY_MODEL || DEFAULT_SPEECH_MODEL,
     })
     .option('threads', {
       alias: 't',
       type: 'number',
-      description: 'CPU threads for recognition',
-      default: DEFAULT_THREADS,
+      description: 'CPU threads for recognition (env BRFLY_THREADS)',
+      default: Number(env.BRFLY_THREADS) || DEFAULT_THREADS,
     })
     .option('models-dir', {
       type: 'string',
@@ -61,9 +81,16 @@ export function parseServeArgs(
     })
     .option('max-mb', {
       type: 'number',
-      description: 'Largest accepted upload, MB',
+      description: 'Largest accepted upload, MB (env BRFLY_MAX_MB)',
       default: DEFAULT_SERVE_MAX_MB,
     })
+    .options(PRECISE_ARG_OPTIONS)
+    .options(
+      analysisArgOptions({
+        speakers: env.BRFLY_SPEAKERS || 'off',
+        events: env.BRFLY_EVENTS === '1' || env.BRFLY_EVENTS === 'true',
+      }),
+    )
     .help()
     .alias('help', 'h')
     .version(false)
@@ -78,45 +105,103 @@ export function parseServeArgs(
     modelsDir: argv.modelsDir,
     apiKey: argv.apiKey || env.BRFLY_API_KEY || undefined,
     maxMb: argv.maxMb,
+    ...pickPreciseArgs(argv),
+    ...pickAnalysisArgs(argv),
   };
 }
 
-/** One line per request on stderr: status, endpoint, file, audio length, time */
+/** A request line as the log shows it (no colour when stderr is not a terminal) */
 export function formatRequestLog(entry: TranscriptionRequestLog): string {
-  const parts = [`${entry.status} ${entry.method} ${entry.path}`];
-  if (entry.file !== undefined) {
-    parts.push(`${entry.file} (${Math.round((entry.bytes ?? 0) / 1024)} KB)`);
-  }
-  if (entry.audioSeconds !== undefined) parts.push(`${entry.audioSeconds.toFixed(1)}s audio`);
-  parts.push(`${entry.ms}ms`);
-  if (entry.error) parts.push(entry.error);
-  return `brfly: ${parts.join(' · ')}\n`;
+  return stripAnsi(formatRequestLine(entry));
+}
+
+/** The address a client on this machine uses for the server */
+export function localUrl(host: string, port: number): string {
+  const local = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+  return `http://${local.includes(':') ? `[${local}]` : local}:${port}`;
+}
+
+/**
+ * A second `brfly serve` on a port its twin already holds: say who serves it and, at a
+ * terminal, follow that instance's log. Exit 0 — under launchd that is not a crash to restart.
+ */
+async function attachToRunning(url: string, apiKey: string | undefined): Promise<void> {
+  const info = (await fetch(`${url}/health`, {
+    headers: apiKey ? { authorization: `Bearer ${apiKey}` } : {},
+    signal: AbortSignal.timeout(2000),
+  })
+    .then((response) => response.json())
+    .catch(() => ({}))) as { pid?: number; logs?: string[]; version?: string };
+  print(
+    `brfly: already running at ${url}${info.pid ? ` (pid ${info.pid}${info.version ? `, v${info.version}` : ''})` : ''} — this process serves nothing`,
+  );
+  const files = (info.logs ?? []).filter((file) => existsSync(file));
+  if (!files.length || !process.stdout.isTTY) return;
+  print(dim(`brfly: following ${files.join(', ')} — Ctrl+C detaches, the server keeps running`));
+  await runLogs({ follow: true, lines: 20, files });
 }
 
 export async function runServe(opts: ServeOptions): Promise<void> {
-  const entry = resolveModelName(opts.model);
-  if (entry.engine !== 'gigaam') {
-    throw new Error(`brfly serve runs GigaAM models only, got ${entry.name}`);
+  installProcessGuards();
+  const url = localUrl(opts.host, opts.port);
+  if ((await probePort(opts.port, new URL(url).hostname)) === 'brfly') {
+    await attachToRunning(url, opts.apiKey);
+    process.exit(0);
   }
-  const paths = await ensureGigaamModels(opts.modelsDir, entry);
-  const recognizer = await createGigaamRecognizer(paths, opts.threads);
 
+  const config = loadUserConfig();
+  if (!isInteractive)
+    logEvent('loading', opts.model, `${opts.threads} threads`, `pid ${process.pid}`);
+  const service = await createServiceFromSetup(opts);
+  const daemon = process.env.BRFLY_DAEMON === '1';
   const server = await startTranscriptionServer({
     host: opts.host,
     port: opts.port,
-    model: entry.name,
+    service,
     apiKey: opts.apiKey,
     maxBytes: opts.maxMb * 1024 * 1024,
-    transcribe: (file) => recognizer.transcribe(file),
-    onRequest: (request) => process.stderr.write(formatRequestLog(request)),
+    modelsDir: opts.modelsDir,
+    analysis: { speakers: opts.speakers, events: opts.events },
+    logFiles: daemon ? logFiles() : undefined,
+    onRequest: logRequest,
   });
-  process.stderr.write(
-    `brfly: serving ${entry.name} at ${server.url}/v1/audio/transcriptions${opts.apiKey ? ' (API key required)' : ''}\n`,
-  );
+  const exposed = !['127.0.0.1', 'localhost', '::1'].includes(opts.host);
 
-  const stop = () => {
-    server.close().then(() => process.exit(0));
-  };
-  process.once('SIGINT', stop);
-  process.once('SIGTERM', stop);
+  if (isInteractive) {
+    printBanner({
+      url,
+      models: service.models,
+      threads: opts.threads,
+      apiKey: opts.apiKey,
+      exposed,
+      configFile: config.loaded ? config.path : undefined,
+    });
+    startRequestBox();
+  } else {
+    // A log file gets one line per event, never the banner: it would carry the key
+    logEvent(
+      'started',
+      `v${APP_VERSION}`,
+      `pid ${process.pid}`,
+      server.url,
+      service.models.join(', '),
+      `${opts.threads} threads`,
+      `max ${opts.maxMb} MB`,
+      opts.apiKey ? 'key on' : yellow(exposed ? 'key OFF, exposed' : 'key off'),
+      config.loaded ? `config ${config.path}` : '',
+    );
+  }
+
+  // launchd and Kubernetes stop with SIGTERM. Say so, and exit non-zero: KeepAlive treats a
+  // kill as a crash to recover from
+  for (const [signal, code] of [
+    ['SIGTERM', 143],
+    ['SIGINT', 130],
+  ] as const) {
+    process.once(signal, () => {
+      logEvent('stopped', signal);
+      server.close().finally(() => process.exit(code));
+      setTimeout(() => process.exit(code), 3000).unref();
+    });
+  }
 }

@@ -16,6 +16,8 @@ dist/
 test-assets/
 debug/
 .models/
+.bench/
+.old/
 
 # Local scratch notes and agent task prompts
 /TODO*.md

@@ -1,13 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import {
-  formatRequestLog,
-  isServeCommand,
-  parseServeArgs,
-} from '../src/commands/serve.js';
+import { formatRequestLog, isServeCommand, parseServeArgs } from '../src/commands/serve.js';
 import { DEFAULT_SERVE_MAX_MB, SPEECH_MODELS_DIR } from '../src/config.js';
 import { getGigaamModelPaths } from '../src/models/registry.js';
+import { createSpeechService } from '../src/server/speechService.js';
 import {
   createTranscriptionHandler,
   type RunningTranscriptionServer,
@@ -36,7 +33,10 @@ function fakeTranscriber(segments = SEGMENTS) {
   return { transcribe, seen };
 }
 
-function upload(fields: Record<string, string> = {}, file: Blob | null = new File(['OggS-fake'], 'voice.ogg')) {
+function upload(
+  fields: Record<string, string> = {},
+  file: Blob | null = new File(['OggS-fake'], 'voice.ogg'),
+) {
   const form = new FormData();
   if (file) form.append('file', file);
   form.append('model', 'gigaam');
@@ -78,10 +78,28 @@ describe('parseServeArgs', () => {
 
   test('parses options; the flag wins over BRFLY_API_KEY', () => {
     const opts = parseServeArgs(
-      ['serve', '--host', '0.0.0.0', '-p', '9000', '-m', 'gigaam:v3', '--api-key', 'flag', '--max-mb', '5'],
+      [
+        'serve',
+        '--host',
+        '0.0.0.0',
+        '-p',
+        '9000',
+        '-m',
+        'gigaam:v3',
+        '--api-key',
+        'flag',
+        '--max-mb',
+        '5',
+      ],
       { BRFLY_API_KEY: 'env' },
     );
-    expect(opts).toMatchObject({ host: '0.0.0.0', port: 9000, model: 'gigaam:v3', apiKey: 'flag', maxMb: 5 });
+    expect(opts).toMatchObject({
+      host: '0.0.0.0',
+      port: 9000,
+      model: 'gigaam:v3',
+      apiKey: 'flag',
+      maxMb: 5,
+    });
   });
 
   test('takes the key from BRFLY_API_KEY', () => {
@@ -90,27 +108,71 @@ describe('parseServeArgs', () => {
 });
 
 describe('formatRequestLog', () => {
-  test('shows file, audio length and time', () => {
+  test('shows model, file, audio length, ×realtime and time', () => {
     const line = formatRequestLog({
       method: 'POST',
       path: '/v1/audio/transcriptions',
       status: 200,
       ms: 1234,
+      model: 'gigaam:v4',
       file: 'voice.ogg',
       bytes: 20480,
       audioSeconds: 6.25,
     });
-    expect(line).toBe('brfly: 200 POST /v1/audio/transcriptions · voice.ogg (20 KB) · 6.3s audio · 1234ms\n');
+    expect(line).toMatch(
+      /^\d\d:\d\d:\d\d POST {3}transcribe gigaam:v4 voice\.ogg 20 KB +200 +1\.2s {2}6\.3s audio · ×5$/,
+    );
   });
 
-  test('shows the error', () => {
-    expect(formatRequestLog({ method: 'GET', path: '/x', status: 404, ms: 1, error: 'Unknown' })).toBe(
-      'brfly: 404 GET /x · 1ms · Unknown\n',
-    );
+  test('shows the error, never a key', () => {
+    const line = formatRequestLog({
+      method: 'POST',
+      path: '/mcp/auth/s3cret',
+      status: 401,
+      ms: 1,
+      error: 'Invalid API key',
+    });
+    expect(line).toContain('/mcp/auth/…');
+    expect(line).not.toContain('s3cret');
+    expect(line).toMatch(/401 +1ms {2}Invalid API key$/);
   });
 });
 
 describe('createTranscriptionHandler', () => {
+  test('a request naming a variant gets the second pass; others do not', async () => {
+    const fake = fakeTranscriber();
+    const refined: number[] = [];
+    const handle = createTranscriptionHandler({
+      transcribe: fake.transcribe,
+      model: 'gigaam:v4',
+      variants: {
+        'gigaam-precise': async (segments) => {
+          refined.push(segments.length);
+          return segments.map((s) => ({ ...s, text: s.text.toUpperCase() }));
+        },
+      },
+    });
+    const form = (model: string) => {
+      const f = new FormData();
+      f.append('file', new File(['OggS-fake'], 'voice.ogg'));
+      f.append('model', model);
+      f.append('response_format', 'text');
+      return f;
+    };
+    expect(await (await handle(post(form('gigaam')))).text()).toBe('Привет, Гриша.\n\nКак дела?\n');
+    expect(await (await handle(post(form('gigaam-precise')))).text()).toBe(
+      'ПРИВЕТ, ГРИША.\n\nКАК ДЕЛА?\n',
+    );
+    // LiteLLM may keep its provider prefix
+    expect(await (await handle(post(form('openai/gigaam-precise')))).text()).toStartWith('ПРИВЕТ');
+    expect(refined).toEqual([2, 2]);
+
+    const models = await (await handle(new Request('http://brfly.test/v1/models'))).json();
+    expect(models.data.map((m: { id: string }) => m.id)).toEqual(['gigaam:v4', 'gigaam-precise']);
+    const health = await (await handle(new Request('http://brfly.test/health'))).json();
+    expect(health.variants).toEqual(['gigaam-precise']);
+  });
+
   test('answers OpenAI json with the transcript and removes the upload', async () => {
     const fake = fakeTranscriber();
     const handle = createTranscriptionHandler({ transcribe: fake.transcribe, model: 'gigaam:v4' });
@@ -124,13 +186,22 @@ describe('createTranscriptionHandler', () => {
   });
 
   test('also serves the path without /v1', async () => {
-    const handle = createTranscriptionHandler({ transcribe: fakeTranscriber().transcribe, model: 'm' });
-    const request = new Request('http://brfly.test/audio/transcriptions', { method: 'POST', body: upload() });
+    const handle = createTranscriptionHandler({
+      transcribe: fakeTranscriber().transcribe,
+      model: 'm',
+    });
+    const request = new Request('http://brfly.test/audio/transcriptions', {
+      method: 'POST',
+      body: upload(),
+    });
     expect((await handle(request)).status).toBe(200);
   });
 
   test('text, srt and vtt formats', async () => {
-    const handle = createTranscriptionHandler({ transcribe: fakeTranscriber().transcribe, model: 'm' });
+    const handle = createTranscriptionHandler({
+      transcribe: fakeTranscriber().transcribe,
+      model: 'm',
+    });
     expect(await (await handle(post(upload({ response_format: 'text' })))).text()).toBe(
       'Привет, Гриша.\n\nКак дела?\n',
     );
@@ -145,8 +216,13 @@ describe('createTranscriptionHandler', () => {
   });
 
   test('verbose_json has segments, duration and language', async () => {
-    const handle = createTranscriptionHandler({ transcribe: fakeTranscriber().transcribe, model: 'm' });
-    const body = await (await handle(post(upload({ response_format: 'verbose_json', language: 'en' })))).json();
+    const handle = createTranscriptionHandler({
+      transcribe: fakeTranscriber().transcribe,
+      model: 'm',
+    });
+    const body = await (
+      await handle(post(upload({ response_format: 'verbose_json', language: 'en' })))
+    ).json();
     expect(body).toEqual({
       task: 'transcribe',
       language: 'en',
@@ -160,7 +236,10 @@ describe('createTranscriptionHandler', () => {
   });
 
   test('silence gives an empty transcript', async () => {
-    const handle = createTranscriptionHandler({ transcribe: fakeTranscriber([]).transcribe, model: 'm' });
+    const handle = createTranscriptionHandler({
+      transcribe: fakeTranscriber([]).transcribe,
+      model: 'm',
+    });
     expect(await (await handle(post(upload()))).json()).toEqual({ text: '' });
   });
 
@@ -195,7 +274,11 @@ describe('createTranscriptionHandler', () => {
 
   test('rejects files over maxBytes', async () => {
     const fake = fakeTranscriber();
-    const handle = createTranscriptionHandler({ transcribe: fake.transcribe, model: 'm', maxBytes: 100 });
+    const handle = createTranscriptionHandler({
+      transcribe: fake.transcribe,
+      model: 'm',
+      maxBytes: 100,
+    });
     const response = await handle(post(upload({}, new File([new Uint8Array(500)], 'big.ogg'))));
     expect(response.status).toBe(413);
     expect(fake.seen).toHaveLength(0);
@@ -210,7 +293,9 @@ describe('createTranscriptionHandler', () => {
           throw new Error(message);
         },
       });
-    expect((await failing('ffmpeg failed to decode /tmp/x: Invalid data')(post(upload()))).status).toBe(400);
+    expect(
+      (await failing('ffmpeg failed to decode /tmp/x: Invalid data')(post(upload()))).status,
+    ).toBe(400);
     const crashed = await failing('onnx exploded')(post(upload()));
     expect(crashed.status).toBe(500);
     expect((await crashed.json()).error.message).toBe('Transcription failed');
@@ -224,15 +309,22 @@ describe('createTranscriptionHandler', () => {
   });
 
   test('lists the model, answers health, 404 and 405', async () => {
-    const handle = createTranscriptionHandler({ transcribe: fakeTranscriber().transcribe, model: 'gigaam:v4' });
-    const models = await (await handle(new Request('http://brfly.test/v1/models'))).json();
-    expect(models.data[0]).toMatchObject({ id: 'gigaam:v4', object: 'model' });
-    expect(await (await handle(new Request('http://brfly.test/health'))).json()).toEqual({
-      status: 'ok',
+    const handle = createTranscriptionHandler({
+      transcribe: fakeTranscriber().transcribe,
       model: 'gigaam:v4',
     });
-    expect((await handle(new Request('http://brfly.test/v1/chat/completions', { method: 'POST' }))).status).toBe(404);
-    expect((await handle(new Request('http://brfly.test/v1/audio/transcriptions'))).status).toBe(405);
+    const models = await (await handle(new Request('http://brfly.test/v1/models'))).json();
+    expect(models.data[0]).toMatchObject({ id: 'gigaam:v4', object: 'model' });
+    const health = await (await handle(new Request('http://brfly.test/health'))).json();
+    expect(health).toMatchObject({ status: 'ok', app: 'brfly', model: 'gigaam:v4', busy: false });
+    expect(health.variants).toBeUndefined();
+    expect(
+      (await handle(new Request('http://brfly.test/v1/chat/completions', { method: 'POST' })))
+        .status,
+    ).toBe(404);
+    expect((await handle(new Request('http://brfly.test/v1/audio/transcriptions'))).status).toBe(
+      405,
+    );
   });
 
   test('runs one transcription at a time', async () => {
@@ -262,7 +354,12 @@ describe('createTranscriptionHandler', () => {
     });
     await handle(post(upload()));
     await handle(new Request('http://brfly.test/nope'));
-    expect(entries[0]).toMatchObject({ status: 200, file: 'voice.ogg', bytes: 9, audioSeconds: 6.25 });
+    expect(entries[0]).toMatchObject({
+      status: 200,
+      file: 'voice.ogg',
+      bytes: 9,
+      audioSeconds: 6.25,
+    });
     expect(entries[1]).toMatchObject({ status: 404, method: 'GET', path: '/nope' });
   });
 });
@@ -293,7 +390,10 @@ describe('startTranscriptionServer', () => {
   });
 
   test('passes errors through', async () => {
-    const response = await fetch(`${server.url}/v1/audio/transcriptions`, { method: 'POST', body: upload() });
+    const response = await fetch(`${server.url}/v1/audio/transcriptions`, {
+      method: 'POST',
+      body: upload(),
+    });
     expect(response.status).toBe(401);
   });
 });
@@ -332,4 +432,58 @@ describe.skipIf(!HAS_GIGAAM)('GigaAM over HTTP (needs the model and ffmpeg)', ()
     });
     expect(response.status).toBe(400);
   }, 30_000);
+});
+
+describe('speakers and sound events over the OpenAI endpoint', () => {
+  function analyzedHandler(defaults?: { speakers?: boolean | number; events?: boolean }) {
+    const asked: unknown[] = [];
+    const service = createSpeechService({
+      model: 'gigaam:v4',
+      transcribe: fakeTranscriber().transcribe,
+      analyze: async (_file, segments, options) => {
+        asked.push(options);
+        return {
+          segments: segments.map((s, i) => ({ ...s, speaker: `S${i + 1}` })),
+          speakers: [
+            { label: 'S1', seconds: 1.5 },
+            { label: 'S2', seconds: 1.75 },
+          ],
+          events: [{ start: 2.5, end: 4, label: 'laughter', source: 'Laughter', score: 0.7 }],
+        };
+      },
+    });
+    return { handle: createTranscriptionHandler({ service, analysis: defaults }), asked };
+  }
+
+  test('plain requests stay plain OpenAI: no analysis, no extra fields', async () => {
+    const { handle, asked } = analyzedHandler();
+    expect(await (await handle(post(upload()))).json()).toEqual({
+      text: 'Привет, Гриша.\n\nКак дела?',
+    });
+    expect(asked).toEqual([]);
+  });
+
+  test('speakers and events form fields', async () => {
+    const { handle, asked } = analyzedHandler();
+    const body = await (
+      await handle(post(upload({ speakers: '2', events: 'true', response_format: 'verbose_json' })))
+    ).json();
+    expect(asked).toEqual([{ speakers: 2, events: true }]);
+    expect(body.segments[1]).toMatchObject({ speaker: 'S2', text: 'Как дела?' });
+    expect(body.speakers).toHaveLength(2);
+    expect(body.events[0].label).toBe('laughter');
+    expect(body.text).toBe('S1: Привет, Гриша.\n\n[laughter 0:03–0:04]\n\nS2: Как дела?');
+    const srt = await (
+      await handle(post(upload({ speakers: 'auto', response_format: 'srt' })))
+    ).text();
+    expect(srt).toContain('S1: Привет, Гриша.');
+  });
+
+  test('server defaults apply; a bad value is a 400', async () => {
+    const { handle, asked } = analyzedHandler({ speakers: true, events: false });
+    await handle(post(upload()));
+    expect(asked).toEqual([{ speakers: true, events: false }]);
+    const bad = await handle(post(upload({ speakers: 'lots' })));
+    expect(bad.status).toBe(400);
+  });
 });

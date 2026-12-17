@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-
+// The config file goes into process.env before config.ts computes its defaults
+import './settings/autoload.js';
 import { access, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,9 +9,12 @@ import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
 import { DEFAULT_MAX_PARSE_RETRIES, generateBrief } from './brief/generateBrief.js';
 import { generateIndex } from './brief/generateIndex.js';
+import { isDaemonCommand, runDaemonCommand } from './commands/daemon.js';
+import { isMcpCommand, parseMcpArgs, runMcp } from './commands/mcp.js';
 import { isModelCommand, runModelCommand } from './commands/modelsCli.js';
 import { isQuickTextCommand, parseQuickTextArgs, runQuickText } from './commands/quickText.js';
 import { isServeCommand, parseServeArgs, runServe } from './commands/serve.js';
+import { isVoicesCommand, runVoicesCommand } from './commands/voices.js';
 import {
   DEFAULT_BRIEF_LANG,
   DEFAULT_BRIEF_STYLE,
@@ -400,6 +404,15 @@ if (isQuickTextCommand(cliArgs)) {
   runModelCommand(cliArgs).catch(failToStderr);
 } else if (isServeCommand(cliArgs)) {
   runServe(parseServeArgs(cliArgs)).catch(failToStderr);
+} else if (isMcpCommand(cliArgs)) {
+  // stdout belongs to the MCP protocol
+  runMcp(parseMcpArgs(cliArgs)).catch(failToStderr);
+} else if (isVoicesCommand(cliArgs)) {
+  runVoicesCommand(cliArgs).catch(failToStderr);
+} else if (isDaemonCommand(cliArgs)) {
+  runDaemonCommand(cliArgs)
+    .then((code) => process.exit(code))
+    .catch(failToStderr);
 } else {
   main().catch((error) => {
     log.error('Fatal error', { error });

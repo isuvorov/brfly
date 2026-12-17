@@ -18,6 +18,15 @@ export {
   MODEL_CATALOG,
   resolveModelName,
 } from './models/registry.js';
+export { createMcpServer, type McpServerOptions } from './server/mcpServer.js';
+export { renderMetrics } from './server/metrics.js';
+export {
+  createSpeechService,
+  type SpeechJob,
+  type SpeechResult,
+  type SpeechService,
+  type SpeechStats,
+} from './server/speechService.js';
 export {
   createTranscriptionHandler,
   type RunningTranscriptionServer,

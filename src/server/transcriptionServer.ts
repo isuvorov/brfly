@@ -1,23 +1,35 @@
+import { timingSafeEqual } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import { Readable } from 'node:stream';
-import { DEFAULT_SERVE_MAX_MB } from '../config.js';
+import { parseFlag, parseSpeakers } from '../commands/analysisArgs.js';
+import { APP_NAME, APP_VERSION, DEFAULT_SERVE_MAX_MB, SPEECH_MODELS_DIR } from '../config.js';
 import { formatSrt, formatVtt, segmentsToText } from '../stt/format.js';
-import type { SpeechSegment, TranscriptionRequestLog, TranscriptionServerOptions } from '../types.js';
+import type {
+  AnalysisOptions,
+  TranscriptionRequestLog,
+  TranscriptionServerOptions,
+} from '../types.js';
+import { CancelledError, errorMessage } from './errors.js';
+import { logError } from './logger.js';
+import { describeMcpRequest, extractPathKey, handleMcpRequest, isMcpPath } from './mcpHttp.js';
+import { countRequest, type HttpCounters, renderMetrics } from './metrics.js';
+import { createSpeechService, type SpeechResult, type SpeechService } from './speechService.js';
 
 /**
- * OpenAI-compatible speech-to-text over HTTP, so anything that speaks the OpenAI
- * audio API — LiteLLM, the openai SDK, curl — can use a local model:
+ * brfly's HTTP face. One process, one loaded model, several doors:
  *
- *   POST /v1/audio/transcriptions   multipart: file, model, [response_format, language]
- *   GET  /v1/models                 the served model
- *   GET  /health
+ *   POST /v1/audio/transcriptions   OpenAI audio API (LiteLLM, the openai SDK, curl)
+ *   GET  /v1/models                 the served model and its variants (gigaam-precise)
+ *   POST /mcp                       MCP over streamable HTTP; /mcp/auth/<key> for header-less clients
+ *   GET  /health                    liveness + queue; pid and log files for a caller with the key
+ *   GET  /__up/<anything>           uptime-monitor probe: answered, never logged
+ *   GET  /metrics                   Prometheus counters: jobs, audio seconds, ×realtime, queue
  *
- * The handler works on Web Request/Response and knows nothing about the model:
- * it gets a SpeechTranscriber, so tests run it without one.
+ * The handler works on Web Request/Response and gets a SpeechService, so tests run it without a model.
  */
 
 const RESPONSE_FORMATS = ['json', 'text', 'srt', 'vtt', 'verbose_json'] as const;
@@ -25,6 +37,7 @@ type ResponseFormat = (typeof RESPONSE_FORMATS)[number];
 
 const TRANSCRIPTION_PATHS = ['/v1/audio/transcriptions', '/audio/transcriptions'];
 const MODELS_PATHS = ['/v1/models', '/models'];
+export const PROBE_PREFIX = '/__up';
 
 // Only an extension ffmpeg might want for probing goes into the temp file name
 const SAFE_EXTENSION = /^\.[a-z0-9]{1,8}$/i;
@@ -57,34 +70,38 @@ function text(body: string, contentType = 'text/plain'): Response {
   return new Response(body, { headers: { 'content-type': `${contentType}; charset=utf-8` } });
 }
 
-function isAuthorized(request: Request, apiKey: string | undefined): boolean {
-  if (!apiKey) return true;
-  return request.headers.get('authorization') === `Bearer ${apiKey}`;
+function sameSecret(given: string, expected: string): boolean {
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/** Recognition is CPU-bound and shares one model: requests run one at a time, in order */
-function createQueue() {
-  let tail: Promise<unknown> = Promise.resolve();
-  return <T>(task: () => Promise<T>): Promise<T> => {
-    const run = tail.then(task, task);
-    tail = run.catch(() => undefined);
-    return run;
-  };
+function bearer(request: Request): string {
+  const header = request.headers.get('authorization') ?? '';
+  return header.startsWith('Bearer ') ? header.slice(7) : '';
+}
+
+export function isProbePath(pathname: string): boolean {
+  return pathname === PROBE_PREFIX || pathname.startsWith(`${PROBE_PREFIX}/`);
 }
 
 function formatResponse(
   format: ResponseFormat,
-  segments: SpeechSegment[],
+  result: Pick<SpeechResult, 'segments' | 'speakers' | 'events'>,
   language: string,
+  analyzed: boolean,
 ): Response {
-  const transcript = segmentsToText(segments);
+  const { segments, events } = result;
+  const transcript = segmentsToText(segments, events);
+  // Extra fields only when asked for: plain OpenAI clients get exactly the OpenAI shape
+  const extra = analyzed ? { speakers: result.speakers, events } : {};
   switch (format) {
     case 'text':
       return text(`${transcript}\n`);
     case 'srt':
-      return text(formatSrt(segments));
+      return text(formatSrt(segments, events));
     case 'vtt':
-      return text(formatVtt(segments), 'text/vtt');
+      return text(formatVtt(segments, events), 'text/vtt');
     case 'verbose_json':
       return json(200, {
         task: 'transcribe',
@@ -92,17 +109,49 @@ function formatResponse(
         duration: segments.at(-1)?.end ?? 0,
         text: transcript,
         segments: segments.map((segment, id) => ({ id, ...segment })),
+        ...extra,
       });
     default:
-      return json(200, { text: transcript });
+      return json(200, { text: transcript, ...extra });
   }
+}
+
+/** The route a request counts under in /metrics: fixed names, never a key or a file name */
+function metricsRoute(pathname: string): string {
+  if (TRANSCRIPTION_PATHS.includes(pathname)) return 'transcriptions';
+  if (MODELS_PATHS.includes(pathname)) return 'models';
+  if (isMcpPath(pathname)) return 'mcp';
+  if (isProbePath(pathname)) return 'probe';
+  if (['/health', '/metrics', '/'].includes(pathname)) return pathname;
+  return 'other';
+}
+
+function resolveService(options: TranscriptionServerOptions): SpeechService {
+  if (options.service) return options.service;
+  if (!options.transcribe || !options.model) {
+    throw new Error('createTranscriptionHandler needs a service, or transcribe and model');
+  }
+  return createSpeechService({
+    transcribe: options.transcribe,
+    model: options.model,
+    variants: options.variants,
+  });
 }
 
 export function createTranscriptionHandler(
   options: TranscriptionServerOptions,
 ): (request: Request) => Promise<Response> {
   const maxBytes = options.maxBytes ?? DEFAULT_SERVE_MAX_MB * 1024 * 1024;
-  const exclusive = createQueue();
+  const service = resolveService(options);
+  const http: HttpCounters = { requests: {} };
+  const mcpOptions = {
+    service,
+    maxBytes,
+    modelsDir: options.modelsDir ?? SPEECH_MODELS_DIR,
+  };
+
+  const isAuthorized = (request: Request) =>
+    !options.apiKey || sameSecret(bearer(request), options.apiKey);
 
   async function transcribe(request: Request, entry: TranscriptionRequestLog): Promise<Response> {
     const declared = Number(request.headers.get('content-length'));
@@ -115,7 +164,7 @@ export function createTranscriptionHandler(
       throw new HttpError(400, 'Expected a multipart/form-data body with a "file" field');
     }
     const file = form.get('file');
-    if (!(file instanceof Blob)) throw new HttpError(400, 'Missing "file" field', 'invalid_request_error');
+    if (!(file instanceof Blob)) throw new HttpError(400, 'Missing "file" field');
     const name = file instanceof File && file.name ? file.name : 'audio';
     entry.file = name;
     entry.bytes = file.size;
@@ -133,17 +182,41 @@ export function createTranscriptionHandler(
       const ext = extname(name);
       const inputFile = join(workDir, `input${SAFE_EXTENSION.test(ext) ? ext : ''}`);
       await writeFile(inputFile, new Uint8Array(await file.arrayBuffer()));
-      const segments = await exclusive(async () => {
-        const found: SpeechSegment[] = [];
-        for await (const segment of options.transcribe(inputFile)) found.push(segment);
-        return found;
+      let analysis: AnalysisOptions;
+      try {
+        analysis = {
+          speakers: parseSpeakers(
+            form.get('speakers') ?? undefined,
+            options.analysis?.speakers ?? false,
+          ),
+          events: parseFlag(form.get('events') ?? undefined, options.analysis?.events ?? false),
+        };
+      } catch (error) {
+        throw new HttpError(400, errorMessage(error));
+      }
+      const result = await service.run({
+        file: inputFile,
+        model: String(form.get('model') ?? ''),
+        source: 'openai',
+        signal: request.signal,
+        analysis,
       });
-      entry.audioSeconds = segments.at(-1)?.end ?? 0;
-      return formatResponse(format, segments, language);
+      entry.model = result.model;
+      entry.audioSeconds = result.audioSeconds;
+      entry.queuedMs = result.queuedMs;
+      return formatResponse(
+        format,
+        result,
+        language,
+        Boolean(analysis.speakers || analysis.events),
+      );
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof CancelledError) {
+        // Nobody reads this answer; 499 is nginx's "client closed request"
+        throw new HttpError(499, error.message, 'cancelled');
+      }
       // An upload ffmpeg cannot read is the client's problem, not the server's
-      if (message.startsWith('ffmpeg failed to decode')) {
+      if (errorMessage(error).startsWith('ffmpeg failed to decode')) {
         throw new HttpError(400, 'Could not decode the audio file');
       }
       throw error;
@@ -152,56 +225,169 @@ export function createTranscriptionHandler(
     }
   }
 
-  async function route(request: Request, entry: TranscriptionRequestLog): Promise<Response> {
+  function health(request: Request): Response {
+    const stats = service.stats();
+    return json(200, {
+      status: 'ok',
+      app: APP_NAME,
+      version: APP_VERSION,
+      model: service.model,
+      ...(service.variants.length ? { variants: service.variants } : {}),
+      busy: stats.busy,
+      queued: stats.queued,
+      uptime: Math.round((Date.now() - stats.startedAt) / 1000),
+      // A second `serve` run uses these to attach; an anonymous probe learns only "alive"
+      ...(options.apiKey && !isAuthorized(request)
+        ? {}
+        : { pid: process.pid, ...(options.logFiles ? { logs: options.logFiles } : {}) }),
+    });
+  }
+
+  /** Per request: the log entry, and `defer()` for an answer that is done only when its stream ends */
+  interface RequestContext {
+    entry: TranscriptionRequestLog;
+    defer(): () => void;
+  }
+
+  async function route(request: Request, ctx: RequestContext): Promise<Response> {
+    const { entry } = ctx;
     const { pathname } = new URL(request.url);
-    if (request.method === 'GET' && pathname === '/health') {
-      return json(200, { status: 'ok', model: options.model });
+    const { method } = request;
+    const readOnly = method === 'GET' || method === 'HEAD';
+    const empty = (status = 200) => new Response(null, { status });
+
+    // ── Open: probes and monitoring ──
+    // Monitors, LiteLLM and `brfly daemon` poll these all day: answered, counted, never logged
+    if (pathname === '/health' && readOnly) {
+      entry.quiet = true;
+      return method === 'HEAD' ? empty() : health(request);
     }
-    if (!isAuthorized(request, options.apiKey)) {
+    if (isProbePath(pathname) && readOnly) {
+      entry.quiet = true;
+      return method === 'HEAD' ? empty() : json(200, { status: 'ok', app: APP_NAME });
+    }
+    if (pathname === '/metrics' && method === 'GET') {
+      entry.quiet = true;
+      return text(
+        renderMetrics(service.stats(), http, { version: APP_VERSION }),
+        'text/plain; version=0.0.4',
+      );
+    }
+    if (pathname === '/' && method === 'GET') {
+      return json(200, {
+        app: APP_NAME,
+        version: APP_VERSION,
+        models: service.models,
+        endpoints: {
+          openai: '/v1/audio/transcriptions',
+          models: '/v1/models',
+          ...(options.mcp === false ? {} : { mcp: '/mcp' }),
+          health: '/health',
+          metrics: '/metrics',
+        },
+      });
+    }
+
+    // ── MCP: Bearer header, or the key in the path for clients that cannot send one ──
+    if (options.mcp !== false && isMcpPath(pathname)) {
+      if (method === 'OPTIONS') return handleMcpRequest(request, mcpOptions);
+      Object.assign(entry, await describeMcpRequest(request));
+      const pathKey = extractPathKey(pathname);
+      const allowed =
+        !options.apiKey ||
+        (pathKey !== null ? sameSecret(pathKey, options.apiKey) : isAuthorized(request));
+      if (!allowed) throw new HttpError(401, 'Invalid API key', 'authentication_error');
+      const done = ctx.defer();
+      return handleMcpRequest(
+        request,
+        {
+          ...mcpOptions,
+          onResult: (result) => {
+            entry.model = result.model;
+            entry.audioSeconds = result.audioSeconds;
+            entry.queuedMs = result.queuedMs;
+          },
+        },
+        ({ toolError }) => {
+          if (toolError) entry.error = toolError;
+          done();
+        },
+      );
+    }
+
+    if (!isAuthorized(request)) {
       throw new HttpError(401, 'Invalid API key', 'authentication_error');
     }
     if (MODELS_PATHS.includes(pathname)) {
-      if (request.method !== 'GET') throw new HttpError(405, 'Use GET');
+      if (method !== 'GET') throw new HttpError(405, 'Use GET');
       return json(200, {
         object: 'list',
-        data: [{ id: options.model, object: 'model', created: 0, owned_by: 'brfly' }],
+        data: service.models.map((id) => ({
+          id,
+          object: 'model',
+          created: 0,
+          owned_by: APP_NAME,
+        })),
       });
     }
     if (TRANSCRIPTION_PATHS.includes(pathname)) {
-      if (request.method !== 'POST') throw new HttpError(405, 'Use POST');
+      if (method !== 'POST') throw new HttpError(405, 'Use POST');
       return transcribe(request, entry);
     }
-    throw new HttpError(404, `Unknown endpoint: ${request.method} ${pathname}`);
+    throw new HttpError(404, `Unknown endpoint: ${method} ${pathname}`);
   }
 
   return async (request) => {
     const started = Date.now();
+    const { pathname } = new URL(request.url);
     const entry: TranscriptionRequestLog = {
       method: request.method,
-      path: new URL(request.url).pathname,
+      path: pathname,
       status: 200,
       ms: 0,
     };
+    // The line is written once the route returned and every deferred stream has ended
+    let waiting = 1;
+    const done = () => {
+      waiting -= 1;
+      if (waiting > 0) return;
+      entry.ms = Date.now() - started;
+      countRequest(http, metricsRoute(pathname), entry.status);
+      options.onRequest?.(entry);
+    };
+    const ctx: RequestContext = {
+      entry,
+      defer: () => {
+        waiting += 1;
+        let called = false;
+        return () => {
+          if (called) return;
+          called = true;
+          done();
+        };
+      },
+    };
     let response: Response;
     try {
-      response = await route(request, entry);
+      response = await route(request, ctx);
     } catch (error) {
       if (error instanceof HttpError) {
         response = errorResponse(error);
         entry.error = error.message;
       } else {
-        entry.error = error instanceof Error ? error.message : String(error);
+        entry.error = errorMessage(error);
+        logError(`${request.method} ${pathname} failed`, error);
         response = errorResponse(new HttpError(500, 'Transcription failed', 'server_error'));
       }
     }
     entry.status = response.status;
-    entry.ms = Date.now() - started;
-    options.onRequest?.(entry);
+    done();
     return response;
   };
 }
 
-function toWebRequest(req: IncomingMessage): Request {
+/** A Web Request over a node request; its signal fires when the client goes away first */
+function toWebRequest(req: IncomingMessage, signal: AbortSignal): Request {
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
     if (Array.isArray(value)) for (const item of value) headers.append(key, item);
@@ -211,6 +397,7 @@ function toWebRequest(req: IncomingMessage): Request {
   return new Request(`http://${req.headers.host ?? 'localhost'}${req.url ?? '/'}`, {
     method: req.method,
     headers,
+    signal,
     body: hasBody ? (Readable.toWeb(req) as unknown as BodyInit) : undefined,
     // Required by Node for a streamed request body
     duplex: 'half',
@@ -222,19 +409,42 @@ export interface RunningTranscriptionServer {
   close(): Promise<void>;
 }
 
+/** Uploading an hour of audio over a slow link takes a while; anything beyond this is stuck */
+const UPLOAD_TIMEOUT_MS = 15 * 60 * 1000;
+
 /** node:http rather than Bun.serve: the published CLI runs under node */
 export async function startTranscriptionServer(
   options: TranscriptionServerOptions & { host: string; port: number },
 ): Promise<RunningTranscriptionServer> {
   const handle = createTranscriptionHandler(options);
-  const server = createServer(async (req, res) => {
+  const server = createServer({ requestTimeout: UPLOAD_TIMEOUT_MS }, async (req, res) => {
+    const abort = new AbortController();
+    // `close` before the answer is written = the client (or LiteLLM's timeout) gave up
+    res.on('close', () => {
+      if (!res.writableFinished) abort.abort();
+    });
+    res.on('error', () => {});
     try {
-      const response = await handle(toWebRequest(req));
+      const response = await handle(toWebRequest(req, abort.signal));
       res.writeHead(response.status, Object.fromEntries(response.headers));
-      res.end(Buffer.from(await response.arrayBuffer()));
-    } catch {
-      res.writeHead(500).end();
+      if (!response.body) {
+        res.end();
+        return;
+      }
+      // Streamed, not buffered: MCP answers over SSE and sends progress while it works
+      for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+        if (abort.signal.aborted) break;
+        res.write(chunk);
+      }
+      res.end();
+    } catch (error) {
+      if (!abort.signal.aborted) logError('Response failed', error);
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
     }
+  });
+  server.on('clientError', (_error, socket) => {
+    if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -244,6 +454,10 @@ export async function startTranscriptionServer(
   const host = options.host.includes(':') ? `[${options.host}]` : options.host;
   return {
     url: `http://${host}:${port}`,
-    close: () => new Promise((resolve) => server.close(() => resolve())),
+    close: () =>
+      new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      }),
   };
 }

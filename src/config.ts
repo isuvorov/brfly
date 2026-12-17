@@ -1,5 +1,25 @@
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+
+/**
+ * brfly's own package.json, one or two levels up: every built file inlines this module, so it
+ * may run from lib/ or lib/server/. A missing one must never be fatal.
+ */
+function readPackageJson(): { version?: string } {
+  for (const up of ['..', '../..']) {
+    try {
+      const pkg = JSON.parse(
+        readFileSync(resolve(import.meta.dirname, up, 'package.json'), 'utf-8'),
+      );
+      if (pkg.name === 'brfly') return pkg;
+    } catch {}
+  }
+  return {};
+}
+
+export const APP_NAME = 'brfly';
+export const APP_VERSION: string = readPackageJson().version ?? '0.0.0';
 
 export const SUPPORTED_EXTENSIONS = ['.mov', '.mp3'] as const;
 
@@ -34,6 +54,8 @@ export const MODEL_SEARCH_DIRS = [
   SPEECH_MODELS_DIR,
   join(DATA_HOME, 'whisper-cpp'),
   '/opt/homebrew/share/whisper-cpp',
+  // Handy (dictation app) keeps ggml whisper models here; whisper-cli reads them as is
+  join(homedir(), 'Library', 'Application Support', 'com.pais.handy', 'models'),
 ];
 
 export const DEFAULT_MODEL = process.env.WHISPER_MODEL || 'large';
@@ -48,15 +70,32 @@ export const SERVE_COMMAND = 'serve';
 export const DEFAULT_SERVE_HOST = process.env.BRFLY_HOST || '127.0.0.1';
 export const DEFAULT_SERVE_PORT = Number(process.env.BRFLY_PORT) || 8765;
 // OpenAI's upload limit for /v1/audio/transcriptions
-export const DEFAULT_SERVE_MAX_MB = 25;
+export const DEFAULT_SERVE_MAX_MB = Number(process.env.BRFLY_MAX_MB) || 25;
+export const MCP_COMMAND = 'mcp';
+export const DAEMON_COMMAND = 'daemon';
+export const LOGS_COMMAND = 'logs';
+export const VOICES_COMMAND = 'voices';
 export const SPEECH_SAMPLE_RATE = 16000;
+export const SPEAKER_MODEL_FILE = '3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx';
+export const SOUND_MODEL_DIR = 'sherpa-onnx-ced-mini-audio-tagging-2024-04-19';
+export const SHERPA_RELEASES_URL = 'https://github.com/k2-fsa/sherpa-onnx/releases/download';
 export const SHERPA_MODELS_URL =
   'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models';
 export const WHISPER_MODELS_URL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main';
 export const VAD_MODEL_FILE = 'silero_vad.onnx';
+export const WHISPER_VAD_MODELS_URL = 'https://huggingface.co/ggml-org/whisper-vad/resolve/main';
+export const WHISPER_VAD_MODEL_FILE = 'ggml-silero-v5.1.2.bin';
 // Longer phrases give the model more context, which noticeably improves punctuation
 export const VAD_MIN_SILENCE_SECONDS = 1.0;
 export const VAD_MAX_SPEECH_SECONDS = 20;
+// Silero's default 0.5 drops quiet and far-mic speech: on Golos farfield WER went 34% → 14% at 0.25
+export const VAD_THRESHOLD = 0.3;
+// Files up to this long skip the VAD and are decoded in one piece
+export const WHOLE_FILE_MAX_SECONDS = VAD_MAX_SPEECH_SECONDS;
+// The unfinished sentence at a VAD cut is decoded again with the next piece; at most this much audio
+export const MAX_CARRY_SECONDS = 8;
+// A sentence without an end mark is printed in parts no longer than this
+export const MAX_SENTENCE_SECONDS = 30;
 // Plain-text paragraphs: a pause this long after a finished sentence starts a new paragraph…
 export const SENTENCE_PARAGRAPH_PAUSE_SECONDS = 0.5;
 // …and a pause this long always does

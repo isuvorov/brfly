@@ -1,3 +1,4 @@
+import type { SpeechService } from './server/speechService.js';
 export interface SrtBlock {
   timecode: string;
   text: string;
@@ -146,7 +147,17 @@ export interface TimingSummary {
   totalSeconds: number;
 }
 
-export type ModelEngine = 'gigaam' | 'whisper' | 'vad';
+export type ModelEngine = 'gigaam' | 'parakeet' | 'whisper' | 'vad' | 'speaker' | 'sound';
+
+/** File names inside a sherpa-onnx NeMo transducer archive */
+export interface TransducerFiles {
+  encoder: string;
+  decoder: string;
+  joiner: string;
+  tokens: string;
+  /** Mel bins the encoder expects: 80 for GigaAM, 128 for Parakeet */
+  featureDim: number;
+}
 
 /** A model `brfly pull` can download, see src/registry.ts */
 export interface ModelEntry {
@@ -165,6 +176,8 @@ export interface ModelEntry {
   files: string[];
   /** Models pulled along with this one */
   requires?: string[];
+  /** Set for sherpa-onnx transducers (GigaAM, Parakeet) */
+  transducer?: TransducerFiles;
 }
 
 export interface InstalledModel {
@@ -176,8 +189,10 @@ export interface InstalledModel {
   external: boolean;
 }
 
-export interface QuickTextOptions {
+export interface QuickTextOptions extends PreciseOptions, AnalysisOptions {
   files: string[];
+  /** GigaAM/Parakeet + an LLM pass over the transcript */
+  precise: boolean;
   srt: boolean;
   model: string;
   modelPath?: string;
@@ -190,14 +205,54 @@ export interface SpeechSegment {
   start: number;
   end: number;
   text: string;
+  /** Who said it: `S1`, `S2`… or a name from the voice library; absent when one voice speaks */
+  speaker?: string;
 }
 
+/** Something audible that is not speech: music, laughter, applause… */
+export interface SoundEvent {
+  start: number;
+  end: number;
+  /** Short lowercase label, e.g. `music` */
+  label: string;
+  /** The AudioSet class it came from, e.g. `Music` */
+  source: string;
+  score: number;
+}
+
+/** One voice in a recording, after clustering */
+export interface SpeakerSummary {
+  /** `S1`… or the matched name */
+  label: string;
+  seconds: number;
+  /** Name from the voice library and how similar the voice was (cosine) */
+  name?: string;
+  similarity?: number;
+}
+
+/** What to find out besides the words */
+export interface AnalysisOptions {
+  /** Who speaks: true = count them automatically, a number = exactly that many, false = skip */
+  speakers?: boolean | number;
+  /** Music, laughter, applause… */
+  events?: boolean;
+}
+
+export interface AnalysisResult {
+  segments: SpeechSegment[];
+  speakers: SpeakerSummary[];
+  events: SoundEvent[];
+}
+
+/** A sherpa-onnx transducer (GigaAM or Parakeet) on disk, plus the Silero VAD */
 export interface GigaamModelPaths {
   encoder: string;
   decoder: string;
   joiner: string;
   tokens: string;
   vad: string;
+  /** Defaults to 80 (GigaAM) */
+  featureDim?: number;
 }
 
 /** A GigaAM model loaded once and reused for many files (createGigaamRecognizer) */
@@ -208,32 +263,65 @@ export interface GigaamRecognizer {
 /** Turns a media file on disk into recognized phrases; the server's only dependency on a model */
 export type SpeechTranscriber = (inputFile: string) => AsyncIterable<SpeechSegment>;
 
-/** One finished request to the transcription server, for logging */
+/** A second pass over recognized phrases, e.g. LLM correction for `gigaam-precise` */
+export type SpeechRefiner = (segments: SpeechSegment[]) => Promise<SpeechSegment[]>;
+
+/** One finished HTTP request (or MCP call) to `brfly serve`, as the log shows it */
 export interface TranscriptionRequestLog {
   method: string;
   path: string;
   status: number;
   ms: number;
+  /** Model that answered a transcription */
+  model?: string;
   /** Uploaded file name and size, for transcription requests */
   file?: string;
   bytes?: number;
   /** Seconds of recognized speech (end of the last phrase) */
   audioSeconds?: number;
+  /** Time spent waiting for the recognizer */
+  queuedMs?: number;
+  /** MCP method or tool name, and the tool's arguments */
+  tool?: string;
+  toolArgs?: Record<string, unknown>;
   error?: string;
+  /** Uptime-monitor probes: answered, never logged */
+  quiet?: boolean;
 }
 
 export interface TranscriptionServerOptions {
-  transcribe: SpeechTranscriber;
+  /** One model, one queue, shared with MCP; built from transcribe/model/variants when absent */
+  service?: SpeechService;
+  transcribe?: SpeechTranscriber;
   /** Model id shown in /v1/models and /health; requests may name any model */
-  model: string;
-  /** When set, requests need `Authorization: Bearer <apiKey>` */
+  model?: string;
+  /** Extra model names: a request naming one gets the same recognition plus that second pass */
+  variants?: Record<string, SpeechRefiner>;
+  /** When set, requests need `Authorization: Bearer <apiKey>` (MCP also takes /mcp/auth/<apiKey>) */
   apiKey?: string;
   /** Largest accepted upload, bytes (OpenAI's limit is 25 MB) */
   maxBytes?: number;
+  /** Models dir for the MCP `list_models` tool */
+  modelsDir?: string;
+  /** Serve MCP at /mcp (default true) */
+  mcp?: boolean;
+  /** Speakers / sound events for requests that do not say (form fields `speakers`, `events`) */
+  analysis?: AnalysisOptions;
+  /** Log files `/health` reports to a caller holding the key */
+  logFiles?: string[];
   onRequest?: (entry: TranscriptionRequestLog) => void;
 }
 
-export interface ServeOptions {
+/** Where `--precise` sends the transcript for correction; see stt/llmCorrect.ts */
+export interface PreciseOptions {
+  llmUrl?: string;
+  llmModel?: string;
+  llmKey?: string;
+  /** File with names and terms, one per line */
+  dict?: string;
+}
+
+export interface ServeOptions extends PreciseOptions, AnalysisOptions {
   host: string;
   port: number;
   model: string;
