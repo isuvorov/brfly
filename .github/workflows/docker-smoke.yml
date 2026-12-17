@@ -1,0 +1,39 @@
+name: docker-smoke
+
+# The npm package in a Linux container, as a pod runs it: real transcriptions, an empty upload,
+# an unknown model. A request that kills the process fails the run, and the release waits for it.
+on:
+  workflow_call:
+  pull_request:
+    branches: [main]
+  push:
+    branches-ignore: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build
+        run: bun run build
+
+      - name: Transcribe in the container
+        run: scripts/docker-smoke.sh
