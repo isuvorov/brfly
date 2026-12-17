@@ -36,9 +36,36 @@ declare module 'sherpa-onnx-node' {
     flush(): void;
   }
 
+  export class OnlineStream {
+    acceptWaveform(wave: Waveform): void;
+    inputFinished(): void;
+  }
+
+  export class SpeakerEmbeddingExtractor {
+    constructor(config: { model: string; numThreads?: number; debug?: number });
+    readonly dim: number;
+    createStream(): OnlineStream;
+    isReady(stream: OnlineStream): boolean;
+    compute(stream: OnlineStream, enableExternalBuffer?: boolean): Float32Array;
+  }
+
+  export interface AudioEvent {
+    name: string;
+    prob: number;
+    index: number;
+  }
+
+  export class AudioTagging {
+    constructor(config: { model: { ced: string; numThreads?: number }; labels: string });
+    createStream(): OfflineStream;
+    compute(stream: OfflineStream, topK?: number): AudioEvent[];
+  }
+
   const sherpa: {
     OfflineRecognizer: typeof OfflineRecognizer;
     Vad: typeof Vad;
+    SpeakerEmbeddingExtractor: typeof SpeakerEmbeddingExtractor;
+    AudioTagging: typeof AudioTagging;
   };
   export default sherpa;
 }

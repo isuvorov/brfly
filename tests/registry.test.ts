@@ -83,3 +83,26 @@ describe('model paths', () => {
     expect(v4.vad).toBe(v2.vad);
   });
 });
+
+describe('parakeet and whisper VAD entries', () => {
+  test('parakeet:v3 is a 128-bin transducer behind Silero VAD', () => {
+    const entry = resolveModelName('parakeet');
+    expect(entry.name).toBe('parakeet:v3');
+    expect(entry.requires).toEqual(['silero-vad']);
+    const paths = getGigaamModelPaths('/m', entry);
+    expect(paths.featureDim).toBe(128);
+    expect(paths.decoder).toBe('/m/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/decoder.int8.onnx');
+    expect(paths.vad).toBe('/m/silero_vad.onnx');
+  });
+
+  test('GigaAM keeps 80 bins; whisper models have no transducer paths', () => {
+    expect(getGigaamModelPaths('/m').featureDim).toBe(80);
+    expect(() => getGigaamModelPaths('/m', resolveModelName('whisper:tiny'))).toThrow();
+  });
+
+  test('ggml Silero VAD for whisper-cli is a single file', () => {
+    const entry = resolveModelName('silero-vad:ggml');
+    expect(entry.archive).toBe(false);
+    expect(entry.path).toBe('ggml-silero-v5.1.2.bin');
+  });
+});
