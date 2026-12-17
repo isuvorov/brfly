@@ -1,3 +1,13 @@
+# [0.2.0](https://github.com/isuvorov/brfly/compare/v0.1.0...v0.2.0) (2026-12-17)
+
+
+### Features
+
+* **daemon:** launchd agent with pinned key, logs, brfly.app launcher with icon for login items ([4d3734b](https://github.com/isuvorov/brfly/commit/4d3734b1551e131251937ff790b50d5ad3ecead6))
+* **server:** one speech service behind openai api and mcp (http + stdio), metrics, logs, config file ([efbd509](https://github.com/isuvorov/brfly/commit/efbd50928a87a48669192995f666b6bf9970f602))
+* **stt:** precise mode with whisper segments and llm correction, wer bench ([0af64ce](https://github.com/isuvorov/brfly/commit/0af64cecad5242466ce5bbd694d61752166fed6b))
+* **stt:** speakers, voice library and sound events ([37ff084](https://github.com/isuvorov/brfly/commit/37ff08446c15edcb837bb0bb75078e77ecd2646f))
+
 # [0.1.0](https://github.com/isuvorov/brfly/compare/v0.0.2...v0.1.0) (2026-12-09)
 
 
