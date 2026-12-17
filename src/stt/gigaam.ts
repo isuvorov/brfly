@@ -1,12 +1,26 @@
 import { spawn } from 'node:child_process';
-import { SPEECH_SAMPLE_RATE, VAD_MAX_SPEECH_SECONDS, VAD_MIN_SILENCE_SECONDS } from '../config.js';
+import {
+  MAX_CARRY_SECONDS,
+  MAX_SENTENCE_SECONDS,
+  SPEECH_SAMPLE_RATE,
+  VAD_MAX_SPEECH_SECONDS,
+  VAD_MIN_SILENCE_SECONDS,
+  VAD_THRESHOLD,
+  WHOLE_FILE_MAX_SECONDS,
+} from '../config.js';
 import { pullModel } from '../models/modelStore.js';
 import { getGigaamModelPaths, resolveModelName } from '../models/registry.js';
 import type { GigaamModelPaths, GigaamRecognizer, ModelEntry, SpeechSegment } from '../types.js';
+import { SampleBuffer } from './sampleBuffer.js';
+import { SentenceAssembler, type TimedToken, toTimedTokens } from './sentences.js';
 
 // Silero VAD consumes audio in fixed windows of this many samples
 const VAD_WINDOW_SIZE = 512;
 const VAD_BUFFER_SECONDS = 60;
+const VAD_PAD_BEFORE_SECONDS = 0.5;
+const VAD_PAD_AFTER_SECONDS = 0.3;
+// Raw audio kept for decoding: a piece, the carried tail before it, and slack
+const AUDIO_KEEP_SECONDS = VAD_BUFFER_SECONDS;
 
 /** Pulls the GigaAM model and Silero VAD on first use; notices go to stderr so stdout stays clean. */
 export async function ensureGigaamModels(
@@ -28,7 +42,7 @@ export function bytesToSamples(bytes: Uint8Array): { samples: Float32Array; rest
   };
 }
 
-function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+export function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
   if (a.length === 0) return b;
   const out = new Uint8Array(a.length + b.length);
   out.set(a, 0);
@@ -57,7 +71,7 @@ export async function createGigaamRecognizer(
   const { default: sherpa } = await import('sherpa-onnx-node');
 
   const recognizer = new sherpa.OfflineRecognizer({
-    featConfig: { sampleRate: SPEECH_SAMPLE_RATE, featureDim: 80 },
+    featConfig: { sampleRate: SPEECH_SAMPLE_RATE, featureDim: paths.featureDim ?? 80 },
     modelConfig: {
       transducer: { encoder: paths.encoder, decoder: paths.decoder, joiner: paths.joiner },
       tokens: paths.tokens,
@@ -73,7 +87,7 @@ export async function createGigaamRecognizer(
       {
         sileroVad: {
           model: paths.vad,
-          threshold: 0.5,
+          threshold: VAD_THRESHOLD,
           minSilenceDuration: VAD_MIN_SILENCE_SECONDS,
           minSpeechDuration: 0.25,
           maxSpeechDuration: VAD_MAX_SPEECH_SECONDS,
@@ -86,21 +100,53 @@ export async function createGigaamRecognizer(
       VAD_BUFFER_SECONDS,
     );
 
+    // Raw audio stays around for a while: a phrase the VAD cut at its length limit is decoded
+    // again together with the next piece, so no word is lost at the cut
+    const audio = new SampleBuffer();
+    const sr = SPEECH_SAMPLE_RATE;
+    const sentences = new SentenceAssembler({
+      maxCarrySeconds: MAX_CARRY_SECONDS,
+      maxSentenceSeconds: MAX_SENTENCE_SECONDS,
+    });
+
+    function decode(from: number, to: number): TimedToken[] {
+      const stream = recognizer.createStream();
+      const start = Math.round(from * sr);
+      stream.acceptWaveform({ samples: audio.slice(start, Math.round(to * sr)), sampleRate: sr });
+      recognizer.decode(stream);
+      const result = recognizer.getResult(stream);
+      return toTimedTokens(result.tokens ?? [], result.timestamps ?? [], start / sr);
+    }
+
     function* drain(): Generator<SpeechSegment> {
       while (!vad.isEmpty()) {
         const segment = vad.front(false);
         vad.pop();
-        const stream = recognizer.createStream();
-        stream.acceptWaveform({ samples: segment.samples, sampleRate: SPEECH_SAMPLE_RATE });
-        recognizer.decode(stream);
-        const text = recognizer.getResult(stream).text.trim();
-        if (!text) continue;
-        yield {
-          start: segment.start / SPEECH_SAMPLE_RATE,
-          end: (segment.start + segment.samples.length) / SPEECH_SAMPLE_RATE,
-          text,
-        };
+        const speechStart = segment.start / sr;
+        const speechEnd = (segment.start + segment.samples.length) / sr;
+        // Silero marks speech a bit late and ends it a bit early: the first and last words need the margin
+        const next = sentences.begin(
+          speechStart,
+          Math.max(0, speechStart - VAD_PAD_BEFORE_SECONDS),
+        );
+        yield* next.emit;
+        const to = speechEnd + VAD_PAD_AFTER_SECONDS;
+        yield* sentences.push(decode(next.from, to), next.from, to, speechEnd);
       }
+    }
+
+    // A short file (a voice message) is decoded whole: the VAD would only lose its quiet words
+    const wholeFileSamples = WHOLE_FILE_MAX_SECONDS * sr;
+    const isShort = () => audio.start === 0 && audio.end <= wholeFileSamples;
+
+    function* finish(): Generator<SpeechSegment> {
+      if (isShort()) {
+        const to = audio.end / sr;
+        yield* sentences.push(decode(0, to), 0, to, to);
+      } else {
+        yield* drain();
+      }
+      yield* sentences.finish();
     }
 
     const ffmpeg = spawn(
@@ -134,20 +180,23 @@ export async function createGigaamRecognizer(
     });
 
     let byteRest: Uint8Array = new Uint8Array(0);
-    let pending: Float32Array = new Float32Array(0);
+    // Samples not yet fed to the VAD (it takes fixed windows)
+    let unread: Float32Array = new Float32Array(0);
 
     for await (const chunk of ffmpeg.stdout) {
       const { samples, rest } = bytesToSamples(concatBytes(byteRest, chunk as Uint8Array));
       byteRest = rest;
-      pending = concatSamples(pending, samples);
+      audio.append(samples);
+      audio.dropBefore(audio.end - AUDIO_KEEP_SECONDS * sr);
+      unread = concatSamples(unread, samples);
 
       let offset = 0;
-      while (pending.length - offset >= VAD_WINDOW_SIZE) {
-        vad.acceptWaveform(pending.slice(offset, offset + VAD_WINDOW_SIZE));
+      while (unread.length - offset >= VAD_WINDOW_SIZE) {
+        vad.acceptWaveform(unread.subarray(offset, offset + VAD_WINDOW_SIZE));
         offset += VAD_WINDOW_SIZE;
       }
-      pending = pending.slice(offset);
-      yield* drain();
+      unread = unread.slice(offset);
+      if (!isShort()) yield* drain();
     }
 
     const code = await exited;
@@ -157,13 +206,14 @@ export async function createGigaamRecognizer(
       );
     }
 
-    if (pending.length > 0) {
+    if (unread.length > 0) {
       const tail = new Float32Array(VAD_WINDOW_SIZE);
-      tail.set(pending);
+      tail.set(unread);
+      audio.append(tail.slice(unread.length));
       vad.acceptWaveform(tail);
     }
     vad.flush();
-    yield* drain();
+    yield* finish();
   }
 
   return { transcribe };

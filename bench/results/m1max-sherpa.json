@@ -1,0 +1,62 @@
+{
+  "label": "m1max-sherpa",
+  "date": "2026-12-15T18:23:47.572Z",
+  "cpu": "Apple M1 Max",
+  "threads": 8,
+  "whisperDevice": "gpu",
+  "golosLimit": 300,
+  "results": [
+    {
+      "id": "gigaam",
+      "label": "GigaAM v4",
+      "loadSeconds": 0.649384458,
+      "golos": {
+        "crowd": {
+          "wer": 0.05154639175257732,
+          "utterances": 298,
+          "audioSeconds": 1199.824874999999,
+          "seconds": 32.943983917
+        },
+        "farfield": {
+          "wer": 0.046276211135213303,
+          "utterances": 300,
+          "audioSeconds": 820.5481249999992,
+          "seconds": 27.88195875
+        }
+      },
+      "long": {
+        "file": "2026-02-16 10-45-58.mp3",
+        "audioSeconds": 1424.105333,
+        "seconds": 20.974424250000002,
+        "words": 2255,
+        "segments": 210
+      }
+    },
+    {
+      "id": "parakeet",
+      "label": "Parakeet TDT 0.6B v3",
+      "loadSeconds": 0.823127375000011,
+      "golos": {
+        "crowd": {
+          "wer": 0.04536082474226804,
+          "utterances": 298,
+          "audioSeconds": 1199.824874999999,
+          "seconds": 37.650334040999994
+        },
+        "farfield": {
+          "wer": 0.13521330441070137,
+          "utterances": 300,
+          "audioSeconds": 820.5481249999992,
+          "seconds": 31.96663087499999
+        }
+      },
+      "long": {
+        "file": "2026-02-16 10-45-58.mp3",
+        "audioSeconds": 1424.105333,
+        "seconds": 24.112127084000008,
+        "words": 2282,
+        "segments": 276
+      }
+    }
+  ]
+}
