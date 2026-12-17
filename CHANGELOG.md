@@ -1,3 +1,10 @@
+## [0.3.1](https://github.com/isuvorov/brfly/compare/v0.3.0...v0.3.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **stt:** pad or skip audio too short for the encoder, onnxruntime aborted the whole server on an empty upload ([8c58add](https://github.com/isuvorov/brfly/commit/8c58add07e8b7a0b91918968fe2f4ddd4c1b2609))
+
 # [0.3.0](https://github.com/isuvorov/brfly/compare/v0.2.0...v0.3.0) (2026-12-17)
 
 
