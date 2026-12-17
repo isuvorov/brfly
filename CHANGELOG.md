@@ -1,3 +1,10 @@
+# [0.3.0](https://github.com/isuvorov/brfly/compare/v0.2.0...v0.3.0) (2026-12-17)
+
+
+### Features
+
+* **serve:** several models in one server, picked by the request's model; unknown model is a 404 model_not_found; whisper on metal; +speakers/+events in the name ([ba4db52](https://github.com/isuvorov/brfly/commit/ba4db52f00f7d1a33b529a939fc6d273b766fefb))
+
 # [0.2.0](https://github.com/isuvorov/brfly/compare/v0.1.0...v0.2.0) (2026-12-17)
 
 
